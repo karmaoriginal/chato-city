@@ -3,7 +3,7 @@
 // Rendimiento Android: geometrías y materiales compartidos vía caché,
 // castShadow solo en piezas grandes, sin luces puntuales por prop
 // (el brillo nocturno se simula con sprites aditivos compartidos).
-import * as THREE from 'three';
+import * as THREE from '../../lib/three.module.js';
 
 // ---------------------------------------------------------------- RNG semilla
 function mulberry32(seed) {
@@ -103,9 +103,10 @@ function glowSprite(color, scale, opacity = 0.55) {
     _glowTex = new THREE.CanvasTexture(c);
   }
   const m = new THREE.SpriteMaterial({
-    map: _glowTex || undefined, color, transparent: true, opacity,
+    color, transparent: true, opacity,
     depthWrite: false, blending: THREE.AdditiveBlending,
   });
+  if (_glowTex) m.map = _glowTex;
   const s = new THREE.Sprite(m);
   s.scale.set(scale, scale, 1);
   return s;
@@ -117,6 +118,173 @@ const HAIR_COLORS = [0x1c1410, 0x2e1d12, 0x4a2c17, 0x7a4a21, 0xb07a3f, 0xd9b26a,
 const SHIRT_COLORS = [0xe64545, 0x2f7fd0, 0x35b26f, 0xf2b234, 0xf27bb5, 0x7a5fd0, 0xf2f2f2, 0x2b2f36, 0x18b8b0, 0xf2702e, 0x9ed13a, 0x3a5a8c, 0xd94f70, 0xefe3c8];
 const PANTS_COLORS = [0x2c4a7c, 0x22304a, 0x3a3f46, 0x6b5136, 0x8a7a5c, 0x1f1f22, 0x5c7a4a, 0x9aa3ad, 0x7c2e35, 0xd8d3c8];
 const SHOE_COLORS = [0xf2f2f2, 0x22252a, 0xc93a3a, 0x2f7fd0, 0x6b4a2e, 0x333333];
+
+// =====================================================================
+// PROPS DESTRUIBLES (V2) — sistema genérico compartido.
+// breakApart(impulse): impulse en espacio MUNDO {x,y,z} (o número =
+// fuerza hacia +Z local, o undefined = empujón suave). El prop se
+// vuelca (piezas "tip" rotan sobre su base) y/o se despieza (piezas
+// "fly" salen despedidas con gravedad, rebote y fricción en el suelo).
+// Animación: llamar a obj.update(dt) O a group.userData.update(t)
+// (uno de los dos, no ambos). `broken` es getter; el colisionador
+// devuelto se marca disabled al romperse (physics V2 lo respeta).
+// =====================================================================
+let _breakSeed = 7;
+function makeBreakable(group, opts = {}) {
+  const rng = mulberry32((opts.seed ?? 1) * 7919 + (_breakSeed += 131));
+  const flyers = [];   // {obj, restY, velScale, up, spread, spin, vel, angVel, active, settled}
+  const tippers = [];  // {obj, axis, angle, angVel, target, length, onImpact, impacted, settled}
+  let broken = false, time = 0, lastT = null, onBreak = opts.onBreak || null;
+  let extraUpdate = opts.extraUpdate || null;
+
+  const collider = opts.collider || null;
+  if (collider) group.userData.collider = collider;
+
+  function addFlyer(obj, o = {}) {
+    const f = {
+      obj, restY: o.restY ?? 0.05, velScale: o.velScale ?? 0.55,
+      up: o.up ?? 1.6, spread: o.spread ?? 1.1, spin: o.spin ?? 4,
+      delay: o.delay ?? 0, vel: new THREE.Vector3(), angVel: new THREE.Vector3(),
+      active: false, settled: false, launched: false,
+    };
+    flyers.push(f);
+    return f;
+  }
+  function addTipper(obj, o = {}) {
+    const tp = {
+      obj, target: o.target ?? 1.52, length: o.length ?? 3,
+      axis: new THREE.Vector3(1, 0, 0), angle: 0, angVel: 0,
+      onImpact: o.onImpact || null, impacted: false, settled: false,
+    };
+    tippers.push(tp);
+    return tp;
+  }
+  // Despega una pieza de su padre conservando su transformada y la
+  // deja como hija directa de group (para simularla en espacio local).
+  function detach(obj) {
+    if (obj.parent === group) return obj;
+    obj.updateWorldMatrix(true, false);
+    group.updateWorldMatrix(true, false);
+    group.attach(obj);
+    return obj;
+  }
+  function launch(f, impulse) {
+    detach(f.obj);
+    f.vel.copy(impulse).multiplyScalar(f.velScale);
+    f.vel.x += (rng() - 0.5) * 2 * f.spread;
+    f.vel.z += (rng() - 0.5) * 2 * f.spread;
+    f.vel.y += f.up * (0.6 + rng() * 0.8);
+    const s = f.spin * (0.5 + rng());
+    f.angVel.set((rng() - 0.5) * 2 * s, (rng() - 0.5) * 2 * s, (rng() - 0.5) * 2 * s);
+    f.active = true; f.launched = true; f.settled = false;
+  }
+
+  function breakApart(impulse) {
+    if (broken) return false;
+    broken = true;
+    group.userData.broken = true;
+    if (collider) collider.disabled = true;
+    // impulso mundo -> local del grupo (el grupo puede estar rotado en Y)
+    let imp;
+    if (impulse == null) imp = new THREE.Vector3(0, 1.2, 3.2);
+    else if (typeof impulse === 'number') imp = new THREE.Vector3(0, impulse * 0.3, impulse);
+    else {
+      imp = new THREE.Vector3(impulse.x || 0, impulse.y || 0, impulse.z || 0);
+      const q = new THREE.Quaternion();
+      group.getWorldQuaternion(q);
+      imp.applyQuaternion(q.invert());
+    }
+    if (imp.lengthSq() < 0.04) imp.set(0, 1, 2.5);
+    const horiz = Math.hypot(imp.x, imp.z);
+    const dir = horiz > 0.01
+      ? { x: imp.x / horiz, z: imp.z / horiz } : { x: 0, z: 1 };
+    const strength = clamp(horiz, 0.6, 14);
+    for (const tp of tippers) {
+      // eje perpendicular a la dirección de caída: up se tumba hacia dir
+      tp.axis.set(dir.z, 0, -dir.x).normalize();
+      tp.angVel = clamp(strength / Math.max(1.2, tp.length), 0.55, 3.2);
+      tp.settled = false;
+    }
+    for (const f of flyers) if (f.delay <= 0) launch(f, imp);
+    if (onBreak) onBreak(imp, dir, strength, { addFlyer, addTipper, detach, launch });
+    return true;
+  }
+
+  function update(dt) {
+    if (!(dt > 0)) dt = 0;
+    dt = Math.min(dt, 0.05);
+    time += dt;
+    if (extraUpdate) extraUpdate(dt, time, broken);
+    if (!broken) return broken;
+    for (const f of flyers) {
+      if (!f.launched && f.delay > 0) {
+        f.delay -= dt;
+        if (f.delay <= 0 && f.pendingImpulse) launch(f, f.pendingImpulse);
+        else continue;
+      }
+      if (!f.active || f.settled) continue;
+      f.vel.y -= 16 * dt;
+      f.obj.position.addScaledVector(f.vel, dt);
+      f.obj.rotation.x += f.angVel.x * dt;
+      f.obj.rotation.y += f.angVel.y * dt;
+      f.obj.rotation.z += f.angVel.z * dt;
+      if (f.obj.position.y <= f.restY) {
+        f.obj.position.y = f.restY;
+        if (f.vel.y < -1.4) f.vel.y *= -0.34; else f.vel.y = 0;
+        const fr = Math.max(0, 1 - 7 * dt);
+        f.vel.x *= fr; f.vel.z *= fr;
+        f.angVel.multiplyScalar(Math.max(0, 1 - 9 * dt));
+        if (f.vel.lengthSq() < 0.02 && f.angVel.lengthSq() < 0.08) {
+          f.vel.set(0, 0, 0); f.angVel.set(0, 0, 0); f.settled = true;
+        }
+      }
+    }
+    for (const tp of tippers) {
+      if (tp.settled) continue;
+      // par gravitatorio: cuanto más tumbado, más acelera (como un árbol)
+      const acc = (14 / Math.max(1, tp.length)) * Math.sin(tp.angle + 0.04);
+      tp.angVel += acc * dt;
+      tp.angle += tp.angVel * dt;
+      if (tp.angle >= tp.target) {
+        tp.angle = tp.target;
+        if (!tp.impacted) {
+          tp.impacted = true;
+          if (tp.onImpact) tp.onImpact();
+        }
+        if (Math.abs(tp.angVel) > 0.85) tp.angVel *= -0.22; // rebote seco
+        else { tp.angVel = 0; tp.settled = true; }
+      }
+      if (tp.angle < 0) { tp.angle = 0; tp.angVel = Math.abs(tp.angVel) * 0.3; }
+      tp.obj.quaternion.setFromAxisAngle(tp.axis, tp.angle);
+    }
+    return broken;
+  }
+  // userData.update(t): t absoluto en segundos (convención V1).
+  group.userData.update = (t) => {
+    const dt = lastT === null ? 0.016 : clamp(t - lastT, 0, 0.05);
+    lastT = t;
+    update(dt);
+  };
+  group.userData.breakApart = breakApart;
+  group.userData.broken = false;
+  return {
+    breakApart, update, addFlyer, addTipper, detach, launch,
+    get broken() { return broken; },
+    setOnBreak(fn) { onBreak = fn; },
+    setExtraUpdate(fn) { extraUpdate = fn; },
+    collider,
+  };
+}
+// Envuelve los hijos actuales de group (con position.y >= minY) en un
+// pivote a altura pivotY para que el conjunto se vuelque desde ahí.
+function wrapUpper(group, pivotY, minY = -Infinity) {
+  const upper = new THREE.Group();
+  upper.position.y = pivotY;
+  const kids = [...group.children].filter((c) => c.position.y >= minY);
+  for (const c of kids) { group.remove(c); c.position.y -= pivotY; upper.add(c); }
+  group.add(upper);
+  return upper;
+}
 
 // =====================================================================
 // PERSONA — humanoide articulado detallado, listo para animar.
@@ -367,56 +535,400 @@ export function createPerson(opts = {}) {
 
   group.userData.parts = { legL, legR, armL, armR, head, torso, chest, body };
 
-  // ---------------------------------------------------------- animación
-  // animate(t, speed): t = tiempo absoluto (s), speed = m/s (0 reposo).
-  // La fase se integra con dt interno para que cambiar de velocidad no
-  // produzca saltos; en reposo respira y se balancea ligeramente.
+  // ---------------------------------------------------------- animación V2
+  // animate(t, speed, pose): t absoluto (s), speed m/s con signo
+  // (negativo = marcha atrás), pose opcional
+  // {punch:0..1, aim:bool, hurt:0..1, carry:bool, handsUp:bool}.
+  // La fase se integra con dt interno: cambiar de velocidad no salta.
   let lastT = null, phase = rng() * Math.PI * 2, blend = 0;
   const phaseOffset = rng() * 10; // respiración desincronizada entre personas
-  function animate(t, speed = 0) {
+  const gazeSeed = rng() * 100;
+  function animate(t, speed = 0, pose = null) {
     const dt = lastT === null ? 0 : clamp(t - lastT, 0, 0.1);
     lastT = t;
+    if (rag.active) return; // el ragdoll manda; animate no pelea con él
     const sp = Math.abs(speed);
+    const dirSign = speed < -0.05 ? -1 : 1;
     const target = clamp(sp / 1.6, 0, 1);                  // 0 reposo -> 1 caminando
     blend += (target - blend) * Math.min(1, dt * 7 + (dt === 0 ? 1 : 0));
-    const run = clamp((sp - 3.2) / 4.5, 0, 1);             // 0 andar -> 1 correr
-    const freq = lerp(1.55, 2.6, clamp(sp / 8, 0, 1));     // zancadas por segundo
-    phase += dt * freq * Math.PI * 2 * Math.max(blend, 0.0001);
+    const run = clamp((sp - 3.0) / 3.6, 0, 1);             // 0 andar -> 1 correr
+    const sprint = clamp((sp - 6.2) / 3.2, 0, 1);          // sprint a tope
+    const freq = lerp(1.5, 2.9, clamp(sp / 9.5, 0, 1));    // zancadas/s
+    phase += dt * freq * Math.PI * 2 * Math.max(blend, 0.0001) * dirSign;
     const s = Math.sin(phase), c = Math.cos(phase);
-    const swing = lerp(0.55, 0.95, run) * blend;           // amplitud de pierna (rad)
-    const armSwing = lerp(0.45, 0.85, run) * blend;
+    const idle = 1 - blend;
+    const breathe = Math.sin(t * 1.7 + phaseOffset);
+    const swing = lerp(0.55, 1.08, run) * blend;           // amplitud pierna
+    const armSwing = lerp(0.45, 1.0, run) * blend;
 
-    // Piernas: balanceo opuesto, rodilla flexiona al avanzar la pierna.
+    // Piernas: balanceo opuesto, rodilla flexiona al recoger la pierna
+    // (más al correr: talón al glúteo), tobillo empuja al despegar.
     legL.hip.rotation.x = -swing * s;
     legR.hip.rotation.x = swing * s;
-    legL.knee.rotation.x = blend * (0.12 + lerp(0.55, 1.25, run) * Math.max(0, Math.sin(phase - 0.7)));
-    legR.knee.rotation.x = blend * (0.12 + lerp(0.55, 1.25, run) * Math.max(0, Math.sin(phase + Math.PI - 0.7)));
-    legL.foot.rotation.x = blend * 0.35 * Math.sin(phase + 0.9);
-    legR.foot.rotation.x = blend * 0.35 * Math.sin(phase + Math.PI + 0.9);
+    legL.hip.rotation.z = -0.03 - 0.02 * c * blend;
+    legR.hip.rotation.z = 0.03 - 0.02 * c * blend;
+    legL.hip.rotation.y = -0.1 * s * blend;
+    legR.hip.rotation.y = -0.1 * s * blend;
+    const kneeAmp = lerp(0.6, 1.55, run);
+    legL.knee.rotation.x = blend * (0.1 + kneeAmp * Math.max(0, Math.sin(phase - 0.75)) ** 1.3);
+    legR.knee.rotation.x = blend * (0.1 + kneeAmp * Math.max(0, Math.sin(phase + Math.PI - 0.75)) ** 1.3);
+    legL.foot.rotation.x = blend * (0.42 * Math.sin(phase + 0.95) - 0.12 * run);
+    legR.foot.rotation.x = blend * (0.42 * Math.sin(phase + Math.PI + 0.95) - 0.12 * run);
 
-    // Brazos: contrarios a la pierna del mismo lado, codo semiflexionado.
-    const breathe = Math.sin(t * 1.7 + phaseOffset);
-    armL.shoulder.rotation.x = armSwing * s;
-    armR.shoulder.rotation.x = -armSwing * s;
-    armL.shoulder.rotation.z = -0.1 - 0.035 * breathe * (1 - blend) - 0.06 * run * blend;
-    armR.shoulder.rotation.z = 0.1 + 0.035 * breathe * (1 - blend) + 0.06 * run * blend;
-    const elbowBase = lerp(0.18, 1.15, run) * blend + 0.08 * (1 - blend);
-    armL.elbow.rotation.x = -elbowBase - 0.25 * blend * Math.max(0, s);
-    armR.elbow.rotation.x = -elbowBase - 0.25 * blend * Math.max(0, -s);
+    // Brazos: contrarios a la pierna del mismo lado; en sprint bombean
+    // con codo cerrado y cruzan ligeramente hacia el centro.
+    armL.shoulder.rotation.x = armSwing * s - 0.12 * sprint * blend;
+    armR.shoulder.rotation.x = -armSwing * s - 0.12 * sprint * blend;
+    armL.shoulder.rotation.z = -0.1 - 0.04 * breathe * idle - 0.1 * run * blend;
+    armR.shoulder.rotation.z = 0.1 + 0.04 * breathe * idle + 0.1 * run * blend;
+    armL.shoulder.rotation.y = 0.22 * sprint * Math.max(0, -s) * blend;
+    armR.shoulder.rotation.y = -0.22 * sprint * Math.max(0, s) * blend;
+    const elbowBase = lerp(0.22, 1.3, run) * blend + 0.1 * idle;
+    armL.elbow.rotation.x = -elbowBase - 0.3 * blend * Math.max(0, s);
+    armR.elbow.rotation.x = -elbowBase - 0.3 * blend * Math.max(0, -s);
+    armL.elbow.rotation.y = 0; armR.elbow.rotation.y = 0;
+    armL.hand.rotation.x = 0.15 * s * blend;
+    armR.hand.rotation.x = -0.15 * s * blend;
 
-    // Cuerpo: rebote vertical (2 por zancada), inclinación al correr,
-    // rotación de hombros/cadera contraria y respiración en reposo.
-    body.position.y = blend * Math.abs(c) * lerp(0.03, 0.075, run)
-      + (1 - blend) * 0.006 * breathe;
-    body.rotation.x = blend * lerp(0.04, 0.22, run);
-    torso.rotation.y = blend * 0.16 * s;
-    torso.rotation.z = blend * 0.045 * c;
-    chest.scale.set(1 + 0.02 * breathe * (1 - blend), 1, 1 + 0.035 * breathe * (1 - blend));
-    head.rotation.x = -blend * lerp(0.02, 0.14, run) + (1 - blend) * 0.03 * Math.sin(t * 0.9 + phaseOffset);
-    head.rotation.y = (1 - blend) * 0.22 * Math.sin(t * 0.45 + phaseOffset * 1.7); // mira alrededor parado
+    // Cadera vs hombros: contrarrotación y balanceo lateral opuestos,
+    // rebote vertical (2 por zancada), inclinación creciente al correr.
+    body.position.y = blend * Math.abs(c) * lerp(0.03, 0.09, run)
+      - 0.02 * run * blend + idle * 0.006 * breathe;
+    body.position.x = blend * 0.035 * c;
+    body.rotation.x = blend * lerp(0.05, 0.34, Math.max(run, sprint));
+    body.rotation.z = blend * 0.03 * c;
+    torso.position.x = blend * 0.045 * c;                  // vaivén de cadera
+    torso.rotation.y = blend * lerp(0.14, 0.3, run) * s;  // cadera gira
+    torso.rotation.z = blend * 0.07 * c;
+    torso.rotation.x = idle * 0.02 * breathe;
+    chest.rotation.y = -blend * lerp(0.18, 0.42, run) * s; // hombros contra
+    chest.rotation.z = -blend * 0.055 * c + idle * 0.012 * Math.sin(t * 0.6 + phaseOffset);
+    chest.rotation.x = idle * 0.03 * breathe;
+    chest.scale.set(1 + 0.025 * breathe * idle, 1, 1 + 0.04 * breathe * idle);
+    // Mirada: en reposo explora con pausas (senos combinados), al correr
+    // fija al frente y compensa la inclinación del tronco.
+    const gaze = Math.sin(t * 0.42 + gazeSeed) + 0.55 * Math.sin(t * 1.13 + gazeSeed * 2.1);
+    head.rotation.y = idle * 0.34 * clamp(gaze, -1.2, 1.2)
+      + blend * 0.08 * s;
+    head.rotation.x = -blend * lerp(0.03, 0.24, run)
+      + idle * (0.05 * Math.sin(t * 0.8 + phaseOffset) + 0.02 * breathe);
+    head.rotation.z = -blend * 0.04 * c + idle * 0.03 * Math.sin(t * 0.5 + gazeSeed);
+
+    // ------------------------------------------------ poses (sobre locomoción)
+    if (pose) {
+      const punch = clamp(pose.punch || 0, 0, 1);
+      const hurt = clamp(pose.hurt || 0, 0, 1);
+      if (pose.carry) {
+        // Carga con ambas manos frente al pecho, tronco algo atrás.
+        const k = 0.92;
+        armL.shoulder.rotation.x = lerp(armL.shoulder.rotation.x, -0.62, k);
+        armR.shoulder.rotation.x = lerp(armR.shoulder.rotation.x, -0.62, k);
+        armL.shoulder.rotation.z = lerp(armL.shoulder.rotation.z, -0.34, k);
+        armR.shoulder.rotation.z = lerp(armR.shoulder.rotation.z, 0.34, k);
+        armL.elbow.rotation.x = lerp(armL.elbow.rotation.x, -1.45, k);
+        armR.elbow.rotation.x = lerp(armR.elbow.rotation.x, -1.45, k);
+        body.rotation.x -= 0.07;
+        head.rotation.x += 0.22; // mira la carga
+      }
+      if (pose.aim) {
+        // Apuntado a dos manos: derecha extendida, izquierda de apoyo,
+        // tronco girado de perfil y cabeza tras la mira.
+        const k = 0.95;
+        armR.shoulder.rotation.x = lerp(armR.shoulder.rotation.x, -1.42, k);
+        armR.shoulder.rotation.z = lerp(armR.shoulder.rotation.z, 0.06, k);
+        armR.shoulder.rotation.y = 0;
+        armR.elbow.rotation.x = lerp(armR.elbow.rotation.x, -0.12, k);
+        armL.shoulder.rotation.x = lerp(armL.shoulder.rotation.x, -1.28, k);
+        armL.shoulder.rotation.z = lerp(armL.shoulder.rotation.z, -0.5, k);
+        armL.shoulder.rotation.y = -0.35;
+        armL.elbow.rotation.x = lerp(armL.elbow.rotation.x, -0.42, k);
+        chest.rotation.y += 0.38;
+        torso.rotation.y += 0.18;
+        head.rotation.y = lerp(head.rotation.y, -0.3, k);
+        head.rotation.x = lerp(head.rotation.x, 0.08, k);
+        body.rotation.x += 0.06;
+      }
+      if (pose.handsUp) {
+        const k = 0.95;
+        armL.shoulder.rotation.z = lerp(armL.shoulder.rotation.z, -2.8, k);
+        armR.shoulder.rotation.z = lerp(armR.shoulder.rotation.z, 2.8, k);
+        armL.shoulder.rotation.x = lerp(armL.shoulder.rotation.x, -0.15, k);
+        armR.shoulder.rotation.x = lerp(armR.shoulder.rotation.x, -0.15, k);
+        armL.elbow.rotation.x = lerp(armL.elbow.rotation.x, -0.25, k);
+        armR.elbow.rotation.x = lerp(armR.elbow.rotation.x, -0.25, k);
+        head.rotation.x -= 0.1;
+      }
+      if (punch > 0) {
+        // Puñetazo derecho: extensión con ease-out, giro de tronco y
+        // cadera, guardia izquierda y mentón escondido.
+        const e = Math.sin(punch * Math.PI * 0.5);
+        armR.shoulder.rotation.x = lerp(armR.shoulder.rotation.x, -1.52, e);
+        armR.shoulder.rotation.z = lerp(armR.shoulder.rotation.z, 0.02, e);
+        armR.shoulder.rotation.y = lerp(armR.shoulder.rotation.y, 0.25, e);
+        armR.elbow.rotation.x = lerp(armR.elbow.rotation.x, -0.04, e);
+        armL.shoulder.rotation.x = lerp(armL.shoulder.rotation.x, -0.85, e * 0.85);
+        armL.elbow.rotation.x = lerp(armL.elbow.rotation.x, -1.85, e * 0.85);
+        chest.rotation.y -= 0.55 * e;
+        torso.rotation.y -= 0.35 * e;
+        body.rotation.x += 0.16 * e;
+        head.rotation.y += 0.3 * e;
+        head.rotation.x += 0.12 * e;
+      }
+      if (hurt > 0) {
+        // Retroceso por golpe: tronco atrás, brazos abiertos, rodillas
+        // flojas y cabeza echada hacia atrás.
+        body.rotation.x -= 0.38 * hurt;
+        chest.rotation.y += 0.3 * hurt;
+        head.rotation.x -= 0.42 * hurt;
+        head.rotation.z += 0.25 * hurt;
+        armL.shoulder.rotation.z -= 0.85 * hurt;
+        armR.shoulder.rotation.z += 0.85 * hurt;
+        armL.shoulder.rotation.x += 0.55 * hurt;
+        armR.shoulder.rotation.x += 0.55 * hurt;
+        armL.elbow.rotation.x -= 0.5 * hurt;
+        armR.elbow.rotation.x -= 0.5 * hurt;
+        legL.knee.rotation.x += 0.35 * hurt;
+        legR.knee.rotation.x += 0.2 * hurt;
+        body.position.y -= 0.06 * hurt;
+      }
+    }
   }
+
+  // ---------------------------------------------------------- arma en mano
+  let currentWeapon = null;
+  function setWeapon(weaponOrNull) {
+    if (currentWeapon && currentWeapon.parent) currentWeapon.parent.remove(currentWeapon);
+    currentWeapon = null;
+    if (!weaponOrNull) return null;
+    const w = weaponOrNull.isObject3D ? weaponOrNull : weaponOrNull.group;
+    if (!w) return null;
+    // Convención: el arma apunta a +Z con la empuñadura en su origen.
+    // Rotarla +90° en X alinea el cañón con el antebrazo (dirección
+    // -Y de la mano): colgando apunta abajo, apuntando va al frente.
+    // Un arma puede declarar userData.gripOffset/gripRotation propios.
+    const off = w.userData.gripOffset;
+    const rot = w.userData.gripRotation;
+    w.position.set(off?.x ?? 0, off?.y ?? -0.07, off?.z ?? 0.02);
+    w.rotation.set(rot?.x ?? Math.PI / 2, rot?.y ?? 0, rot?.z ?? 0);
+    armR.hand.add(w);
+    currentWeapon = w;
+    return w;
+  }
+
+  // ---------------------------------------------------------- RAGDOLL V2
+  // Propio (sin depender de physics.js): el cuerpo pivota sobre la
+  // pelvis, vuela/tumba con velocidad y giro en espacio mundo, rebota
+  // en el suelo (y=0) con fricción y las extremidades cuelgan con
+  // resortes hacia la gravedad local, con límites articulares.
+  // startRagdoll(velocity {x,y,z} mundo, spin: número rad/s de
+  // voltereta o {x,y,z} velocidad angular mundo).
+  const rag = {
+    active: false, settled: false, time: 0, settleTimer: 0, contact: false,
+    vel: new THREE.Vector3(), angVel: new THREE.Vector3(),
+    heading: 0, joints: [],
+  };
+  // Articulaciones con resorte: [objeto, minX, maxX, minZ, maxZ, rigidez, tipo]
+  const jointDefs = [
+    [legL.hip, -2.2, 1.5, -0.9, 0.9, 26, 'limb'], [legR.hip, -2.2, 1.5, -0.9, 0.9, 26, 'limb'],
+    [legL.knee, -0.05, 2.4, -0.15, 0.15, 20, 'knee'], [legR.knee, -0.05, 2.4, -0.15, 0.15, 20, 'knee'],
+    [legL.foot, -0.9, 0.9, -0.3, 0.3, 14, 'foot'], [legR.foot, -0.9, 0.9, -0.3, 0.3, 14, 'foot'],
+    [armL.shoulder, -2.9, 2.2, -2.9, 2.9, 22, 'limb'], [armR.shoulder, -2.9, 2.2, -2.9, 2.9, 22, 'limb'],
+    [armL.elbow, -2.5, -0.02, -0.2, 0.2, 18, 'elbow'], [armR.elbow, -2.5, -0.02, -0.2, 0.2, 18, 'elbow'],
+    [head, -0.85, 0.95, -0.65, 0.65, 30, 'head'],
+    [torso, -0.55, 0.7, -0.45, 0.45, 34, 'trunk'], [chest, -0.5, 0.6, -0.4, 0.4, 34, 'trunk'],
+  ];
+  for (const [obj, minX, maxX, minZ, maxZ, stiff, kind] of jointDefs) {
+    rag.joints.push({
+      obj, minX, maxX, minZ, maxZ, stiff, kind,
+      vx: 0, vz: 0, seed: rng() * 20,
+    });
+  }
+  const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
+  const _q1 = new THREE.Quaternion();
+  const PELVIS = 0.93; // altura de la pelvis en unidades locales
+
+  function startRagdoll(velocity = {}, spin = 0) {
+    const v = velocity || {};
+    if (!rag.active) {
+      // guardar rumbo para resetPose y pasar el pivote a la pelvis
+      _v1.set(0, 0, 1).applyQuaternion(group.quaternion);
+      rag.heading = Math.atan2(_v1.x, _v1.z);
+      group.position.y += PELVIS * scaleH;
+      body.position.set(0, -PELVIS, 0);
+      body.rotation.set(0, 0, 0);
+      torso.position.set(0, PELVIS, 0);
+      chest.scale.set(1, 1, 1);
+      rag.vel.set(0, 0, 0);
+      rag.angVel.set(0, 0, 0);
+      rag.time = 0; rag.settleTimer = 0;
+      for (const j of rag.joints) { j.vx = (rng() - 0.5) * 3; j.vz = (rng() - 0.5) * 3; }
+    }
+    rag.active = true; rag.settled = false;
+    group.userData.ragdollActive = true;
+    rag.vel.x += v.x || 0;
+    rag.vel.y += Math.max(0, v.y || 0);
+    rag.vel.z += v.z || 0;
+    if (spin && typeof spin === 'object') {
+      rag.angVel.x += spin.x || 0; rag.angVel.y += spin.y || 0; rag.angVel.z += spin.z || 0;
+    } else if (spin) {
+      // voltereta alrededor del eje perpendicular a la velocidad
+      const hv = Math.hypot(rag.vel.x, rag.vel.z);
+      if (hv > 0.1) _v1.set(rag.vel.z / hv, 0, -rag.vel.x / hv);
+      else _v1.set(1, 0, 0);
+      rag.angVel.addScaledVector(_v1, spin);
+    }
+    // un empujón sin giro igual tumba: par según el impulso
+    if (!spin) {
+      const hv = Math.hypot(rag.vel.x, rag.vel.z);
+      if (hv > 0.5) {
+        _v1.set(rag.vel.z / hv, 0, -rag.vel.x / hv);
+        rag.angVel.addScaledVector(_v1, clamp(hv * 0.32, 0.8, 4.5));
+      }
+    }
+    return true;
+  }
+
+  function ragdollStep(dt) {
+    rag.time += dt;
+    const restR = 0.2 * scaleH; // radio aprox. del cuerpo tumbado
+    rag.vel.y -= 16 * dt;
+    group.position.addScaledVector(rag.vel, dt);
+    // rotación del cuerpo completo (cuaternión, sin gimbal)
+    const angSpeed = rag.angVel.length();
+    if (angSpeed > 1e-5) {
+      _q1.setFromAxisAngle(_v1.copy(rag.angVel).normalize(), angSpeed * dt);
+      group.quaternion.premultiply(_q1).normalize();
+    }
+    // suelo: extremos cabeza/pies como cápsula pelvis->cabeza y pelvis->pies
+    rag.contact = false;
+    let penetration = 0, contactR = null;
+    for (const endY of [0.82, -PELVIS]) {
+      _v1.set(0, endY * scaleH, 0).applyQuaternion(group.quaternion);
+      const lowY = group.position.y + _v1.y - restR;
+      if (lowY < 0 && -lowY > penetration) { penetration = -lowY; contactR = _v1.clone(); }
+    }
+    if (group.position.y - restR < 0) {
+      penetration = Math.max(penetration, restR - group.position.y);
+      if (!contactR) contactR = new THREE.Vector3(0, -restR, 0);
+    }
+    if (penetration > 0) {
+      rag.contact = true;
+      group.position.y += penetration;
+      const impact = Math.max(0, -rag.vel.y);
+      if (rag.vel.y < 0) rag.vel.y = impact > 2.2 ? impact * 0.32 : 0;
+      // fricción con el suelo y pérdida de giro
+      const fr = Math.exp(-(3.2 + impact * 0.35) * dt);
+      rag.vel.x *= fr; rag.vel.z *= fr;
+      rag.angVel.multiplyScalar(Math.exp(-3.4 * dt));
+      if (impact > 1.2 && contactR) {
+        // el golpe en un extremo hace girar el cuerpo y sacude miembros
+        _v2.crossVectors(contactR, _v3.set(0, impact * 0.5, 0));
+        rag.angVel.addScaledVector(_v2, 0.55);
+        for (const j of rag.joints) {
+          j.vx += (rng() - 0.5) * impact * 1.6;
+          j.vz += (rng() - 0.5) * impact * 1.6;
+        }
+      }
+      // al perder energía se tumba del todo (eje corporal horizontal)
+      const energy = rag.vel.length() + rag.angVel.length() * 0.6;
+      if (energy < 2.6 || rag.time > 4) {
+        _v1.set(0, 1, 0).applyQuaternion(group.quaternion); // eje corporal
+        _v2.set(_v1.x, 0, _v1.z);
+        if (_v2.lengthSq() < 0.02) _v2.set(Math.sin(rag.heading), 0, Math.cos(rag.heading));
+        _v2.normalize();                                     // eje deseado
+        _v3.set(0, 0, 1).applyQuaternion(group.quaternion); // frente actual
+        _v3.addScaledVector(_v2, -_v3.dot(_v2));
+        if (_v3.lengthSq() < 0.02) _v3.set(0, 1, 0);
+        _v3.normalize();
+        const xAxis = new THREE.Vector3().crossVectors(_v2, _v3).normalize();
+        const m = new THREE.Matrix4().makeBasis(xAxis, _v2, _v3);
+        _q1.setFromRotationMatrix(m);
+        const k = 1 - Math.exp(-(rag.time > 4 ? 7 : 3.2) * dt);
+        group.quaternion.slerp(_q1, k).normalize();
+        group.position.y += (restR - group.position.y) * Math.min(1, dt * 6);
+      }
+    } else {
+      rag.angVel.multiplyScalar(Math.exp(-0.12 * dt)); // aire: casi sin freno
+    }
+    // asentamiento: en el suelo y casi quieto un rato
+    const speed = rag.vel.length();
+    if (rag.contact && speed < 0.55 && rag.angVel.length() < 1.1) {
+      rag.settleTimer += dt;
+      if (rag.settleTimer > 0.35 || rag.time > 6) {
+        rag.settled = true;
+        rag.vel.multiplyScalar(Math.max(0, 1 - 10 * dt));
+        rag.angVel.multiplyScalar(Math.max(0, 1 - 10 * dt));
+        if (Math.abs(group.position.y - restR) < 0.02) group.position.y = restR;
+      }
+    } else rag.settleTimer = 0;
+
+    // extremidades: resorte hacia colgar según la gravedad local
+    _q1.copy(group.quaternion).invert();
+    _v1.set(0, -1, 0).applyQuaternion(_q1); // gravedad en espacio del cuerpo
+    const hangX = Math.asin(clamp(-_v1.z, -1, 1)); // rot.x que cuelga el miembro
+    const hangZ = Math.asin(clamp(_v1.x, -1, 1));
+    const flail = rag.settled ? 0.06 : clamp(0.25 + speed * 0.06, 0.25, 0.9);
+    for (const j of rag.joints) {
+      let tx = 0, tz = 0;
+      if (j.kind === 'limb') { tx = hangX; tz = hangZ; }
+      else if (j.kind === 'knee') tx = clamp(hangX * 0.7 + 0.35, 0, 1.6);
+      else if (j.kind === 'elbow') tx = clamp(hangX * 0.6 - 0.45, -1.7, -0.05);
+      else if (j.kind === 'head') { tx = hangX * 0.55; tz = hangZ * 0.55; }
+      else if (j.kind === 'trunk') { tx = hangX * 0.3; tz = hangZ * 0.3; }
+      else if (j.kind === 'foot') tx = hangX * 0.4;
+      tx += Math.sin(rag.time * 6.3 + j.seed) * flail * 0.35;
+      tz += Math.cos(rag.time * 5.1 + j.seed * 1.7) * flail * 0.3;
+      const damp = rag.settled ? 9 : 4.2;
+      j.vx += ((tx - j.obj.rotation.x) * j.stiff - j.vx * damp) * dt;
+      j.vz += ((tz - j.obj.rotation.z) * j.stiff - j.vz * damp) * dt;
+      j.obj.rotation.x += j.vx * dt;
+      j.obj.rotation.z += j.vz * dt;
+      if (j.obj.rotation.x < j.minX) { j.obj.rotation.x = j.minX; j.vx *= -0.3; }
+      if (j.obj.rotation.x > j.maxX) { j.obj.rotation.x = j.maxX; j.vx *= -0.3; }
+      if (j.obj.rotation.z < j.minZ) { j.obj.rotation.z = j.minZ; j.vz *= -0.3; }
+      if (j.obj.rotation.z > j.maxZ) { j.obj.rotation.z = j.maxZ; j.vz *= -0.3; }
+      j.obj.rotation.y *= Math.max(0, 1 - 5 * dt); // la torsión se relaja
+    }
+  }
+  function updateRagdoll(dt) {
+    if (!rag.active) return false;
+    let remain = clamp(dt || 0, 0, 0.1);
+    while (remain > 0) {
+      const step = Math.min(remain, 1 / 60);
+      ragdollStep(step);
+      remain -= step;
+    }
+    return rag.active;
+  }
+  function resetPose() {
+    rag.active = false; rag.settled = false; rag.time = 0; rag.settleTimer = 0;
+    rag.vel.set(0, 0, 0); rag.angVel.set(0, 0, 0);
+    group.userData.ragdollActive = false;
+    group.position.y = 0;
+    group.quaternion.setFromAxisAngle(_v1.set(0, 1, 0), rag.heading);
+    body.position.set(0, 0, 0);
+    body.rotation.set(0, 0, 0);
+    torso.position.set(0, PELVIS, 0);
+    torso.rotation.set(0, 0, 0);
+    chest.rotation.set(0, 0, 0);
+    chest.scale.set(1, 1, 1);
+    for (const j of rag.joints) { j.obj.rotation.set(0, 0, 0); j.vx = 0; j.vz = 0; }
+    armL.shoulder.rotation.z = -0.1;
+    armR.shoulder.rotation.z = 0.1;
+    blend = 0;
+    animate(lastT ?? 0, 0);
+    return true;
+  }
+  group.userData.ragdollActive = false;
   animate(0, 0);
-  return { group, animate, height };
+  return {
+    group, animate, height,
+    startRagdoll, updateRagdoll, resetPose, setWeapon,
+    get ragdollActive() { return rag.active; },
+    get ragdollSettled() { return rag.settled; },
+    get weapon() { return currentWeapon; },
+    handR: armR.hand, handL: armL.hand,
+  };
 }
 
 // =====================================================================
@@ -544,7 +1056,34 @@ export function createTree(seed = 1) {
     radius = canopyR;
   }
   group.userData.trunkRadius = 0.35;
-  return { group, radius };
+  // V2 destruible: todo el árbol se vuelca desde la base, quedan el
+  // tocón y parte de la copa se despieza al golpear el suelo.
+  const upper = wrapUpper(group, 0.18);
+  cyl(group, BARK_DARK(), 0, 0.22, 0, 0.68, 0.5, 0.68, true);   // tocón
+  cyl(group, mat(0xc9a877, 1), 0, 0.48, 0, 0.6, 0.05, 0.6);     // corte claro
+  const bk = makeBreakable(group, {
+    seed,
+    collider: { minX: -0.35, maxX: 0.35, minZ: -0.35, maxZ: 0.35, height: 3 },
+  });
+  let savedImpulse = null;
+  bk.setOnBreak((imp) => { savedImpulse = imp; });
+  const canopy = [...upper.children]
+    .filter((c) => c.position.y > 2.0)
+    .sort((a, b) => b.position.y - a.position.y)
+    .slice(0, 6);
+  const canopyFlyers = canopy.map((c) => bk.addFlyer(c, {
+    restY: Math.max(0.25, c.scale.y * 0.32), velScale: 0.3, up: 1.1, spread: 1.4, spin: 2.2, delay: 9999,
+  }));
+  bk.addTipper(upper, {
+    target: 1.5, length: 4.5,
+    onImpact: () => {
+      for (const f of canopyFlyers) bk.launch(f, savedImpulse || new THREE.Vector3(0, 1, 3));
+    },
+  });
+  return {
+    group, radius, breakApart: bk.breakApart, update: bk.update, collider: bk.collider,
+    get broken() { return bk.broken; },
+  };
 }
 
 // =====================================================================
@@ -593,13 +1132,39 @@ export function createLamp() {
   head.add(glow);
   let on = false;
   function setOn(v) {
-    on = !!v;
+    on = !!v && !group.userData.broken; // una farola rota no enciende
     lensMat.emissiveIntensity = on ? 2.6 : 0;
     lensMat.color.setHex(on ? 0xfff6da : 0xcfd4d9);
     glow.visible = on;
   }
   group.userData.isOn = () => on;
-  return { group, setOn };
+  // V2 destruible: el poste se vuelca desde la base y el cabezal sale
+  // despedido (con cristales) y se apaga.
+  const upper = wrapUpper(group, 0.45, 0.9);
+  group.remove(arm); arm.position.y = -0.45; upper.add(arm); // geometría absoluta
+  const bk = makeBreakable(group, {
+    seed: 11,
+    collider: { minX: -0.22, maxX: 0.22, minZ: -0.22, maxZ: 0.22, height: 5 },
+  });
+  bk.addTipper(upper, { target: 1.53, length: 5.5 });
+  bk.addFlyer(head, { restY: 0.16, velScale: 0.75, up: 2.2, spread: 0.8, spin: 5 });
+  const shardMat = mat(0xdfeaf2, 0.2, 0.1);
+  const shards = [];
+  for (let i = 0; i < 6; i++) {
+    const sh = box(head, shardMat, (i % 3 - 1) * 0.1, -0.1, 0.05 + Math.floor(i / 3) * 0.25,
+      0.09, 0.02, 0.16);
+    sh.visible = false;
+    shards.push(sh);
+    bk.addFlyer(sh, { restY: 0.03, velScale: 0.9, up: 1.4, spread: 1.6, spin: 9 });
+  }
+  bk.setOnBreak(() => {
+    setOn(false);
+    for (const sh of shards) sh.visible = true;
+  });
+  return {
+    group, setOn, breakApart: bk.breakApart, update: bk.update, collider: bk.collider,
+    get broken() { return bk.broken; },
+  };
 }
 
 // =====================================================================
@@ -718,7 +1283,21 @@ export function createBench() {
   }
   // travesaño bajo el asiento
   box(group, iron, 0, 0.38, 0, 1.76, 0.05, 0.05);
-  return { group };
+  // V2 destruible: listones, respaldo y laterales salen despedidos.
+  const bk = makeBreakable(group, {
+    seed: 23,
+    collider: { minX: -0.95, maxX: 0.95, minZ: -0.35, maxZ: 0.35, height: 0.6 },
+  });
+  for (const c of [...group.children]) {
+    bk.addFlyer(c, {
+      restY: c.position.y > 0.4 ? 0.09 : 0.05,
+      velScale: 0.6, up: 1.8, spread: 1.2, spin: 4.5,
+    });
+  }
+  return {
+    group, breakApart: bk.breakApart, update: bk.update, collider: bk.collider,
+    get broken() { return bk.broken; },
+  };
 }
 
 // =====================================================================
@@ -769,7 +1348,92 @@ export function createHydrant() {
   nozzle(0, 0.42, 0.105, 0.16);          // frontal
   nozzle(Math.PI / 2, 0.5, 0.075, 0.13); // lateral
   nozzle(-Math.PI / 2, 0.5, 0.075, 0.13);
-  return { group };
+  // V2 destruible: el cuerpo salta y la base escupe un chorro de agua
+  // (cono transparente + partículas + charco), animado en update /
+  // group.userData.update(t). Las partículas nacen solo al romperse.
+  const upper = wrapUpper(group, 0.16, 0.18);
+  cyl(group, redDark, 0, 0.14, 0, 0.34, 0.16, 0.34, true); // muñón que queda
+  const bk = makeBreakable(group, {
+    seed: 37,
+    collider: { minX: -0.24, maxX: 0.24, minZ: -0.24, maxZ: 0.24, height: 0.9 },
+  });
+  bk.addFlyer(upper, { restY: 0.2, velScale: 0.8, up: 2.8, spread: 0.7, spin: 6 });
+  for (const c of [...upper.children]) { // las bocas se arrancan aparte
+    if (c.isGroup) bk.addFlyer(c, { restY: 0.09, velScale: 1.05, up: 2.2, spread: 1.3, spin: 8 });
+  }
+  let water = null;
+  function makeWater() {
+    const g = new THREE.Group();
+    g.position.y = 0.2;
+    group.add(g);
+    const jetMat = new THREE.MeshBasicMaterial({
+      color: 0x9fdcff, transparent: true, opacity: 0.3,
+      depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const jet = add(g, unitCone(), jetMat, 0, 1.65, 0, 0.62, 3.3, 0.62);
+    const core = add(g, unitCone(), new THREE.MeshBasicMaterial({
+      color: 0xe8f7ff, transparent: true, opacity: 0.45,
+      depthWrite: false, blending: THREE.AdditiveBlending,
+    }), 0, 1.45, 0, 0.3, 2.9, 0.3);
+    const crown = sphLow(g, jetMat, 0, 3.25, 0, 1.15, 0.55, 1.15);
+    const puddle = cyl(group, new THREE.MeshBasicMaterial({
+      color: 0x3a7bd5, transparent: true, opacity: 0.35, depthWrite: false,
+    }), 0, 0.02, 0, 0.4, 0.02, 0.4);
+    const N = 150;
+    const pos = new Float32Array(N * 3);
+    const vel = new Float32Array(N * 3);
+    const wrng = mulberry32(99);
+    function respawn(i, randomAge) {
+      const a = wrng() * Math.PI * 2, r = wrng() * 0.09;
+      pos[i * 3] = Math.cos(a) * r; pos[i * 3 + 1] = 0; pos[i * 3 + 2] = Math.sin(a) * r;
+      const spread = 0.25 + wrng() * 1.15;
+      vel[i * 3] = Math.cos(a) * spread;
+      vel[i * 3 + 1] = 6.2 + wrng() * 3.2;
+      vel[i * 3 + 2] = Math.sin(a) * spread;
+      if (randomAge) { // precargar el chorro ya formado
+        const age = wrng() * 0.85;
+        pos[i * 3] += vel[i * 3] * age;
+        pos[i * 3 + 1] += vel[i * 3 + 1] * age - 6 * age * age;
+        pos[i * 3 + 2] += vel[i * 3 + 2] * age;
+        vel[i * 3 + 1] -= 12 * age;
+      }
+    }
+    for (let i = 0; i < N; i++) respawn(i, true);
+    const pgeo = new THREE.BufferGeometry();
+    pgeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const points = new THREE.Points(pgeo, new THREE.PointsMaterial({
+      color: 0xbfe9ff, size: 0.07, transparent: true, opacity: 0.85, depthWrite: false,
+    }));
+    points.frustumCulled = false;
+    g.add(points);
+    return { g, jet, core, crown, puddle, pos, vel, pgeo, respawn, N };
+  }
+  bk.setOnBreak(() => { if (!water) water = makeWater(); });
+  bk.setExtraUpdate((dt, time) => {
+    if (!water) return;
+    const pulse = 1 + 0.13 * Math.sin(time * 17) + 0.06 * Math.sin(time * 29);
+    water.jet.scale.set(0.62 * pulse, 3.3, 0.62 * pulse);
+    water.core.scale.set(0.3 * (2 - pulse), 2.9, 0.3 * (2 - pulse));
+    water.crown.scale.set(1.15 * pulse, 0.55, 1.15 * pulse);
+    water.g.rotation.y += dt * 2.4;
+    const target = 3.4;
+    const cur = water.puddle.scale.x;
+    const next = cur + (target - cur) * Math.min(1, dt * 0.7);
+    water.puddle.scale.set(next, 0.02, next);
+    for (let i = 0; i < water.N; i++) {
+      water.vel[i * 3 + 1] -= 12 * dt;
+      water.pos[i * 3] += water.vel[i * 3] * dt;
+      water.pos[i * 3 + 1] += water.vel[i * 3 + 1] * dt;
+      water.pos[i * 3 + 2] += water.vel[i * 3 + 2] * dt;
+      if (water.pos[i * 3 + 1] < -0.16) water.respawn(i, false);
+    }
+    water.pgeo.attributes.position.needsUpdate = true;
+  });
+  return {
+    group, breakApart: bk.breakApart, update: bk.update, collider: bk.collider,
+    get broken() { return bk.broken; },
+    get waterActive() { return !!water; },
+  };
 }
 
 // =====================================================================
@@ -976,4 +1640,181 @@ export function createDumpster(seed = 1) {
     cone(group, mat(0x1c1e22, 0.55), bag.position.x, 0.68, bag.position.z, 0.18, 0.2);
   }
   return { group };
+}
+
+// =====================================================================
+// V2 — CAJA, BARRIL Y VALLA destruibles.
+// Todos: {group, breakApart(impulse), broken, update(dt), collider}
+// y group.userData.update(t) / userData.breakApart / userData.broken.
+// =====================================================================
+
+// Caja de madera ~0.72 m: listones por cara, esquineros, tapa y
+// diagonal. Al romperse cada listón sale despedido.
+export function createCrate(seed = 1) {
+  const rng = mulberry32(seed);
+  const group = new THREE.Group();
+  const S = 0.72, H = S / 2;
+  const wood = mat(0xb0824f, 0.9);
+  const woodDark = mat(0x8f6538, 0.95);
+  const inner = box(group, mat(0x6e4f2c, 1), 0, H, 0, S - 0.1, S - 0.08, S - 0.1, true);
+  inner.visible = true;
+  const pieces = [inner];
+  // caras: 3 listones horizontales por lado
+  for (let side = 0; side < 4; side++) {
+    const a = side * Math.PI / 2;
+    const dx = Math.sin(a), dz = Math.cos(a);
+    for (let i = 0; i < 3; i++) {
+      const y = 0.13 + i * 0.23;
+      const plank = box(group, i % 2 ? woodDark : wood,
+        dx * (H - 0.02), y, dz * (H - 0.02),
+        side % 2 ? 0.045 : S, 0.19, side % 2 ? S : 0.045, true);
+      pieces.push(plank);
+    }
+  }
+  // esquineros verticales
+  for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+    pieces.push(box(group, woodDark, sx * (H - 0.035), H, sz * (H - 0.035),
+      0.09, S + 0.02, 0.09, true));
+  }
+  // tapa: 3 listones + marco
+  for (let i = 0; i < 3; i++) {
+    pieces.push(box(group, i % 2 ? wood : woodDark, 0, S + 0.015, -0.24 + i * 0.24,
+      S, 0.045, 0.21, true));
+  }
+  // diagonal frontal y sello oscuro (estarcido)
+  const diag = box(group, woodDark, 0, H, H + 0.005, 0.13, S * 1.28, 0.03, true);
+  diag.rotation.z = Math.PI / 4;
+  pieces.push(diag);
+  const stamp = box(group, mat(0x4a3826, 1), 0, H, H + 0.028, 0.3, 0.2, 0.012);
+  pieces.push(stamp);
+  void rng;
+  const bk = makeBreakable(group, {
+    seed,
+    collider: { minX: -H, maxX: H, minZ: -H, maxZ: H, height: S },
+  });
+  for (const p of pieces) {
+    bk.addFlyer(p, { restY: 0.06, velScale: 0.62, up: 2.0, spread: 1.5, spin: 6 });
+  }
+  return {
+    group, breakApart: bk.breakApart, update: bk.update, collider: bk.collider,
+    radius: H * 1.2, height: S,
+    get broken() { return bk.broken; },
+  };
+}
+
+// Barril metálico 0.9 m. createBarrel(explosive) o ({explosive, color}).
+// El explosivo es rojo con banda de peligro; breakApart lo vuelca y
+// le arranca la tapa (la explosión la gestiona main: userData.explosive).
+export function createBarrel(explosive = false) {
+  const opts = (explosive && typeof explosive === 'object') ? explosive : { explosive: !!explosive };
+  const isExplosive = !!opts.explosive;
+  const group = new THREE.Group();
+  const bodyColor = opts.color ?? (isExplosive ? 0xc22e24 : 0x2f6fb2);
+  const bodyMat = mat(bodyColor, 0.45, 0.45);
+  const darkMat = mat(0x2b3038, 0.5, 0.6);
+  // cuerpo en pivote de base para volcarse entero
+  const upper = new THREE.Group();
+  upper.position.y = 0.02;
+  group.add(upper);
+  const bodyMesh = add(upper, geo('barrelBody', () =>
+    new THREE.CylinderGeometry(0.3, 0.3, 0.9, 20)), bodyMat, 0, 0.45, 0, 1, 1, 1, true);
+  bodyMesh.castShadow = true;
+  for (const y of [0.22, 0.45, 0.68]) { // nervaduras
+    const rib = add(upper, geo('barrelRib', () => new THREE.TorusGeometry(0.305, 0.022, 8, 24)),
+      bodyMat, 0, y, 0);
+    rib.rotation.x = Math.PI / 2;
+  }
+  cyl(upper, darkMat, 0, 0.03, 0, 0.62, 0.06, 0.62, true); // base
+  if (isExplosive) {
+    cyl(upper, mat(0xf2b234, 0.55), 0, 0.56, 0, 0.615, 0.2, 0.615); // banda peligro
+    for (let i = 0; i < 8; i++) { // franjas negras diagonales
+      const a = (i / 8) * Math.PI * 2;
+      const stripe = box(upper, darkMat, Math.cos(a) * 0.31, 0.56, Math.sin(a) * 0.31,
+        0.09, 0.2, 0.02);
+      stripe.rotation.y = -a + Math.PI / 2;
+      stripe.rotation.z = 0.6;
+    }
+    // triángulo de aviso frontal
+    const tri = cone(upper, mat(0xf2b234, 0.55), 0, 0.32, 0.305, 0.2, 0.18, 0.03);
+    tri.rotation.x = 0;
+    box(upper, darkMat, 0, 0.32, 0.325, 0.035, 0.1, 0.012);
+    sphLow(upper, darkMat, 0, 0.255, 0.325, 0.04);
+  } else {
+    cyl(upper, mat(0xe8e4da, 0.7), 0, 0.56, 0, 0.615, 0.16, 0.615); // etiqueta
+    box(upper, darkMat, 0, 0.58, 0.31, 0.3, 0.05, 0.012);
+    box(upper, darkMat, 0, 0.5, 0.31, 0.22, 0.04, 0.012);
+  }
+  // tapa separable con tapón
+  const lid = new THREE.Group();
+  lid.position.y = 0.9;
+  upper.add(lid);
+  cyl(lid, bodyMat, 0, 0.025, 0, 0.6, 0.05, 0.6, true);
+  const rim = add(lid, geo('barrelRim', () => new THREE.TorusGeometry(0.29, 0.025, 8, 24)),
+    darkMat, 0, 0.05, 0);
+  rim.rotation.x = Math.PI / 2;
+  cyl(lid, darkMat, 0.17, 0.07, 0.1, 0.11, 0.05); // tapón
+  group.userData.explosive = isExplosive;
+  const bk = makeBreakable(group, {
+    seed: isExplosive ? 53 : 59,
+    collider: { minX: -0.31, maxX: 0.31, minZ: -0.31, maxZ: 0.31, height: 0.92 },
+  });
+  bk.addTipper(upper, { target: 1.45, length: 1.1 });
+  bk.addFlyer(lid, { restY: 0.05, velScale: 0.85, up: 3.0, spread: 0.9, spin: 7 });
+  return {
+    group, breakApart: bk.breakApart, update: bk.update, collider: bk.collider,
+    explosive: isExplosive, radius: 0.31, height: 0.92,
+    get broken() { return bk.broken; },
+  };
+}
+
+// Valla de estacas de madera a lo largo de X, ~1.1 m de alto.
+// createFence(length). Al romperse vuelan estacas y travesaños.
+export function createFence(length = 4) {
+  const L = clamp(length || 4, 0.8, 30);
+  const group = new THREE.Group();
+  const wood = mat(0xa97c50, 0.95);
+  const woodDark = mat(0x86603a, 0.95);
+  const pieces = [];
+  // postes cada ~2 m con caperuza
+  const postCount = Math.max(2, Math.round(L / 2) + 1);
+  for (let i = 0; i < postCount; i++) {
+    const x = -L / 2 + (i / (postCount - 1)) * L;
+    const post = new THREE.Group();
+    post.position.set(x, 0, -0.05);
+    group.add(post);
+    box(post, woodDark, 0, 0.58, 0, 0.13, 1.16, 0.13, true);
+    cone(post, woodDark, 0, 1.22, 0, 0.2, 0.14, 0.2, true);
+    pieces.push(post);
+  }
+  // travesaños en dos mitades (se parten por el centro)
+  for (const y of [0.32, 0.82]) {
+    for (const s of [-1, 1]) {
+      pieces.push(box(group, woodDark, s * L / 4, y, -0.035, L / 2, 0.09, 0.04, true));
+    }
+  }
+  // estacas con punta
+  const spacing = 0.34;
+  const count = Math.max(2, Math.floor(L / spacing));
+  for (let i = 0; i <= count; i++) {
+    const x = -L / 2 + (i / count) * L;
+    const picket = new THREE.Group();
+    picket.position.set(x, 0, 0.02);
+    group.add(picket);
+    box(picket, i % 2 ? wood : woodDark, 0, 0.5, 0, 0.15, 1.0, 0.035, true);
+    const tip = cone(picket, i % 2 ? wood : woodDark, 0, 1.06, 0, 0.15, 0.13, 0.035, true);
+    tip.rotation.y = Math.PI / 4;
+    pieces.push(picket);
+  }
+  const bk = makeBreakable(group, {
+    seed: Math.round(L * 10) + 3,
+    collider: { minX: -L / 2, maxX: L / 2, minZ: -0.12, maxZ: 0.12, height: 1.1 },
+  });
+  for (const p of pieces) {
+    bk.addFlyer(p, { restY: 0.07, velScale: 0.58, up: 1.7, spread: 1.1, spin: 5 });
+  }
+  return {
+    group, breakApart: bk.breakApart, update: bk.update, collider: bk.collider,
+    length: L, height: 1.15,
+    get broken() { return bk.broken; },
+  };
 }

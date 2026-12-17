@@ -1,11 +1,19 @@
-// Chato City — edificios e interiores procedurales.
+// Chato City — edificios e interiores procedurales (V2).
 // Torres con fachada texturizada + lobby, casas entrables con interior completo
-// y tiendas entrables según el letrero. Sin assets externos: todo geometría
+// y tiendas entrables según el letrero. Sin assets externos: geometría
 // instanciada (un InstancedMesh por tipo de geometría/material, color por
-// instancia) y texturas canvas compartidas, para rendir en Android.
+// instancia) y texturas canvas compartidas, para rendir en Android; solo las
+// hojas de puerta y los cristales rompibles son meshes propios.
 // Convenciones: frente = +Z local, origen en el suelo y centro de la planta,
-// colisionadores AABB locales {minX,maxX,minZ,maxZ,height}.
-import * as THREE from 'three';
+// colisionadores AABB locales {minX,maxX,minZ,maxZ,height}, rotaciones de
+// edificio en múltiplos de 90°.
+// V2: devuelve además doors[] interactivos (ver addDoor; principal primero,
+// cerrada al inicio, locked si no entrable; el hueco del muro queda libre y
+// main pone el bloqueador si está cerrada), enterable y breakWindowAt(pos).
+// Hitboxes auditadas: solo muros, barandillas (con hueco en la puerta) y
+// muebles grandes a su tamaño visual; nada en porche/escalones/plantas/buzón.
+// Navegabilidad verificada por BFS radio 0.45 desde la calle a cada estancia.
+import * as THREE from '../../lib/three.module.js';
 
 // ---------------------------------------------------------------- utilidades
 function rngFrom(seed) {
@@ -664,8 +672,18 @@ function addWindow(b, theta, u, y, dist, w, h, o = {}) {
   l.box(frame, 0.13, h + 0.18, 0.16, u + w / 2 + 0.03, y, dist + 0.02, {});
   // alféizar con goterón
   l.box(shade(frame, 0.94), w + 0.34, 0.09, 0.3, u, y - h / 2 - 0.13, dist + 0.09, {});
-  // cristal y parteluces
-  l.glassPlane(o.frosted ? 0xdceef2 : (o.glass ?? 0x9fc6dd), w, h, u, y, gz, {});
+  // cristal y parteluces (rompible: mesh propio registrado, fuera del batch)
+  if (o.registry && !fake) {
+    const p = l.pt(u, y, gz);
+    const pane = new THREE.Mesh(GEO.plane, MAT.glass);
+    pane.scale.set(w, h, 1);
+    pane.position.set(p[0], p[1], p[2]);
+    pane.rotation.y = theta;
+    b.mesh(pane);
+    registerPane(o.registry, pane, p[0], p[1], p[2], w, h, theta);
+  } else {
+    l.glassPlane(o.frosted ? 0xdceef2 : (o.glass ?? 0x9fc6dd), w, h, u, y, gz, {});
+  }
   const mull = o.mullions ?? Math.max(1, Math.round(w / 0.9));
   for (let i = 1; i < mull; i++) {
     l.box(frame, 0.055, h, 0.07, u - w / 2 + (w / mull) * i, y, gz + 0.02, {});
@@ -739,7 +757,87 @@ function addWindow(b, theta, u, y, dist, w, h, o = {}) {
   }
 }
 
-// Puerta con marco y hoja (cerrada, abierta hacia dentro, o doble acristalada).
+// ------------------------------------------------- V2: puertas y ventanas
+// Materiales de color compartidos para hojas de puerta (meshes reales, no
+// instanciados: la hoja debe poder girar en su pivote).
+const colorMatCache = new Map();
+function colorMat(hex, rough = 0.7) {
+  const key = `${hex}|${rough}`;
+  if (!colorMatCache.has(key)) {
+    colorMatCache.set(key, new THREE.MeshStandardMaterial({ color: hex, roughness: rough, metalness: 0.05 }));
+  }
+  return colorMatCache.get(key);
+}
+// Registro de cristales rompibles del frente: cada cristal es un mesh propio
+// (no instanciado) para poder ocultarlo al romperlo sin tocar el batch.
+function makeWindowRegistry(group) { return { group, list: [] }; }
+function registerPane(reg, mesh, x, y, z, w, h, theta) {
+  if (reg) reg.list.push({ mesh, x, y, z, w, h, theta, broken: false });
+}
+// breakWindowAt(localPos {x,y?,z}) -> true si rompió el cristal frontal más
+// cercano (dentro de su marco + margen). Deja esquirlas en el marco y en el
+// suelo interior. Solo cristales reales del frente/escaparate: las ventanas
+// falsas de planta alta no se registran (detrás hay muro macizo).
+function makeBreakWindowAt(reg) {
+  return function breakWindowAt(localPos) {
+    if (!localPos || !reg) return false;
+    let best = null, bestD = Infinity;
+    for (const p of reg.list) {
+      if (p.broken) continue;
+      const dy = localPos.y === undefined ? 0 : (p.y - localPos.y) * 0.7;
+      const d = Math.hypot(p.x - localPos.x, p.z - (localPos.z ?? p.z), dy);
+      if (d < Math.max(p.w, p.h) * 0.62 + 0.55 && d < bestD) { best = p; bestD = d; }
+    }
+    if (!best) return false;
+    best.broken = true;
+    best.mesh.visible = false;
+    const g = new THREE.Group();
+    g.position.set(best.x, best.y, best.z);
+    g.rotation.y = best.theta;
+    const r = rngFrom(Math.floor((best.x + 60) * 131 + (best.z + 60) * 17 + best.y * 7) + 5);
+    const shard = (sx, sy, x, y, z, o = {}) => {
+      const m = new THREE.Mesh(GEO.plane, MAT.glass);
+      m.scale.set(sx, sy, 1); m.position.set(x, y, z);
+      m.rotation.set(o.rx || 0, o.ry || 0, o.rz || 0);
+      g.add(m);
+    };
+    // esquirlas pegadas al marco
+    for (let i = 0; i < 14; i++) {
+      const edge = Math.floor(r() * 4);
+      const along = rand(r, -0.48, 0.48);
+      const x = edge < 2 ? along * best.w : (edge === 2 ? -best.w / 2 + 0.06 : best.w / 2 - 0.06);
+      const y = edge < 2 ? (edge === 0 ? -best.h / 2 + 0.07 : best.h / 2 - 0.07) : along * best.h;
+      shard(rand(r, 0.12, 0.42), rand(r, 0.1, 0.36), x, y, 0, { rz: rand(r, -0.7, 0.7) });
+    }
+    // trozos caídos dentro (lado -Z local del cristal)
+    for (let i = 0; i < 8; i++) {
+      shard(rand(r, 0.15, 0.4), rand(r, 0.12, 0.3),
+        rand(r, -best.w / 2, best.w / 2), -best.y + 0.06, rand(r, -1.1, -0.25),
+        { rx: -Math.PI / 2, rz: rand(r, 0, 3) });
+    }
+    reg.group.add(g);
+    return true;
+  };
+}
+// Colisionador de barandilla (segmento alineado a ejes, grosor fino). Solo
+// tramos reales; el hueco de la escalera/puerta queda libre a propósito.
+function railingCollider(list, x1, z1, x2, z2, height = 0.95) {
+  const t = 0.07;
+  if (Math.abs(z2 - z1) < 0.01 && Math.abs(x2 - x1) > 0.3) {
+    col(list, Math.min(x1, x2), Math.max(x1, x2), z1 - t, z1 + t, height);
+  } else if (Math.abs(x2 - x1) < 0.01 && Math.abs(z2 - z1) > 0.3) {
+    col(list, x1 - t, x1 + t, Math.min(z1, z2), Math.max(z1, z2), height);
+  }
+}
+
+// Puerta interactiva V2: marco instanciado + hoja(s) en pivote real (mesh
+// propio, NO fusionado ni instanciado). Devuelve
+// {pivot, pivots, position:{x,z} local, width, height, isOpen, openAmount,
+//  locked, name, setOpen(t)}; setOpen(0..1) gira la hoja hacia dentro (-n)
+// y actualiza isOpen (t>=0.5). Cerrada al inicio; si locked, setOpen no abre
+// (edificio no entrable: main no debe poner bloqueador ni prompt).
+// El hueco del colisionador de muro queda libre: main pone el bloqueador
+// cuando la puerta está cerrada.
 function addDoor(b, theta, u, dist, w, h, o = {}) {
   const l = new L(b, 0, 0, 0, theta);
   const frame = o.frame ?? 0xf4f1ea, color = o.color ?? 0x7a4a30;
@@ -750,55 +848,87 @@ function addDoor(b, theta, u, dist, w, h, o = {}) {
   l.box(0x8b939c, w + 0.2, 0.07, 0.55, u, baseY + 0.035, dist - 0.05, {}); // umbral
   const leaves = o.double ? 2 : 1;
   const leafW = w / leaves;
+  const pivots = [];
   for (let i = 0; i < leaves; i++) {
-    const hingeU = u - w / 2 + i * leafW + (o.double && i === 1 ? leafW : 0);
-    const dirSign = o.double && i === 1 ? -1 : 1;
-    const open = o.openAngle && (o.openLeaf === undefined || o.openLeaf === i) ? o.openAngle : 0;
-    const a = open;
-    const dir = [dirSign * Math.cos(a), -Math.sin(a)]; // en (u,n): abre hacia dentro (-n)
-    const cx = hingeU + dir[0] * leafW / 2, cz = (dist - 0.12) + dir[1] * leafW / 2;
-    const yaw = Math.atan2(-dir[1], dir[0]);
-    const nrm = [Math.sin(yaw), Math.cos(yaw)]; // normal exterior de la hoja en (u,n)
-    const at = (along, out) => [hingeU + dir[0] * along + nrm[0] * out, (dist - 0.12) + dir[1] * along + nrm[1] * out];
+    // Bisagra en la jamba; la hoja se modela en el pivote extendiéndose +X
+    // local desde la bisagra. s=+1 hoja hacia +u, s=-1 hacia -u (pivote
+    // girado PI). Abrir = girar hacia -n (dentro): rotation.y = base + s*t*max.
+    const s = o.double ? (i === 0 ? 1 : -1) : (o.hinge === 1 ? -1 : 1);
+    const hingeU = o.double ? u + (i === 0 ? -w / 2 : w / 2) : u - s * w / 2;
+    const pivot = new THREE.Group();
+    pivot.name = 'door-leaf-pivot';
+    const pp = l.pt(hingeU, baseY, dist - 0.12);
+    pivot.position.set(pp[0], pp[1], pp[2]);
+    const base = theta + (s < 0 ? Math.PI : 0);
+    pivot.rotation.y = base;
+    const mat = colorMat(color), darkMat = colorMat(shade(color, 0.82));
+    const frameMat = colorMat(frame);
+    const brass = colorMat(0xc9a86a, 0.35);
+    const part = (geo, m, sx, sy, sz, x, y, z, rot = {}) => {
+      const mesh = new THREE.Mesh(geo, m);
+      mesh.scale.set(sx, sy, sz);
+      mesh.position.set(x, y, z);
+      mesh.rotation.set(rot.rx || 0, rot.ry || 0, rot.rz || 0);
+      mesh.castShadow = rot.shadow !== false;
+      mesh.receiveShadow = true;
+      pivot.add(mesh);
+      return mesh;
+    };
     if (o.glass) {
       // hoja acristalada con bastidor
-      l.box(color, leafW, 0.14, 0.08, cx, baseY + h - 0.07, cz, { ry: yaw });
-      l.box(color, leafW, 0.34, 0.08, cx, baseY + 0.17, cz, { ry: yaw });
-      for (const s of [0.06, leafW - 0.06]) {
-        const p = at(s, 0);
-        l.box(color, 0.12, h, 0.08, p[0], baseY + h / 2, p[1], { ry: yaw });
-      }
-      const gp = at(leafW / 2, 0);
-      l.glassPlane(0xa8d4e8, leafW - 0.16, h - 0.55, gp[0], baseY + h / 2 + 0.1, gp[1], { ry: yaw });
-      l.box(color, leafW - 0.1, 0.09, 0.09, cx, baseY + h * 0.42, cz, { ry: yaw });
+      part(GEO.box, mat, leafW, 0.14, 0.08, leafW / 2, h - 0.07, 0);
+      part(GEO.box, mat, leafW, 0.34, 0.08, leafW / 2, 0.17, 0);
+      part(GEO.box, mat, 0.12, h, 0.08, 0.06, h / 2, 0);
+      part(GEO.box, mat, 0.12, h, 0.08, leafW - 0.06, h / 2, 0);
+      part(GEO.box, mat, leafW - 0.1, 0.09, 0.09, leafW / 2, h * 0.42, 0);
+      part(GEO.plane, MAT.glass, leafW - 0.16, h - 0.55, 1, leafW / 2, h / 2 + 0.1, 0, { shadow: false });
+      // tirador vertical junto al canto libre
+      part(GEO.cyl, brass, 0.05, 0.85, 0.05, leafW - 0.2, 1.15, 0.11);
+      part(GEO.cyl, brass, 0.05, 0.85, 0.05, leafW - 0.2, 1.15, -0.11);
     } else {
-      l.box(color, leafW - 0.04, h - 0.04, 0.09, cx, baseY + h / 2, cz, { ry: yaw, shadow: 'both' });
+      part(GEO.box, mat, leafW - 0.04, h - 0.04, 0.09, leafW / 2, h / 2, 0);
       // paneles moldurados en ambas caras
       for (const out of [0.062, -0.062]) {
         for (const [py, ph] of [[h * 0.72, h * 0.38], [h * 0.26, h * 0.34]]) {
-          const p = at(leafW / 2, out);
-          l.box(shade(color, 0.82), leafW * 0.62, ph, 0.03, p[0], baseY + py, p[1], { ry: yaw });
-          l.box(shade(color, 1.14), leafW * 0.5, ph * 0.82, 0.035, p[0], baseY + py, p[1], { ry: yaw });
+          part(GEO.box, darkMat, leafW * 0.62, ph, 0.035, leafW / 2, py, out);
         }
       }
       if (o.lite) { // ventanita superior
-        const p = at(leafW / 2, 0.01);
-        l.glassPlane(0xbfe0ee, leafW * 0.44, h * 0.2, p[0], baseY + h * 0.8, p[1], { ry: yaw });
-        l.box(frame, leafW * 0.44 + 0.08, 0.06, 0.1, p[0], baseY + h * 0.8 + h * 0.1 + 0.03, p[1], { ry: yaw });
+        part(GEO.plane, MAT.glass, leafW * 0.44, h * 0.2, 1, leafW / 2, h * 0.8, 0.01, { shadow: false });
+        part(GEO.box, frameMat, leafW * 0.44 + 0.08, 0.06, 0.1, leafW / 2, h * 0.8 + h * 0.1 + 0.03, 0.01);
+        part(GEO.box, frameMat, leafW * 0.44 + 0.08, 0.06, 0.1, leafW / 2, h * 0.8 - h * 0.1 - 0.03, 0.01);
+      }
+      // mirilla + buzón en la cara exterior (+Z local), no en interiores
+      if (!o.plain) {
+        part(GEO.cyl, brass, 0.06, 0.05, 0.06, leafW / 2, 1.62, 0.07, { rx: Math.PI / 2 });
+        part(GEO.box, colorMat(0xb08d4f, 0.4), leafW * 0.42, 0.09, 0.04, leafW / 2, 0.42, 0.07);
       }
     }
-    // manija
-    const hp = at(leafW - 0.16, 0.1);
-    l.sph(0xc9a86a, 0.11, 0.11, 0.11, hp[0], baseY + 1.05, hp[1], {});
-    const hp2 = at(leafW - 0.16, -0.1);
-    l.sph(0xc9a86a, 0.11, 0.11, 0.11, hp2[0], baseY + 1.05, hp2[1], {});
-    if (!o.glass) { // mirilla + buzón + placa
-      const pp = at(leafW / 2, 0.07);
-      l.cyl(0xc9a86a, 0.06, 0.05, pp[0], baseY + 1.62, pp[1], { rx: Math.PI / 2, ry: yaw });
-      const mp = at(leafW / 2, 0.07);
-      l.box(0xb08d4f, leafW * 0.42, 0.09, 0.04, mp[0], baseY + 0.42, mp[1], { ry: yaw });
-    }
+    // manijas en ambas caras, junto al canto libre
+    const handleY = Math.min(1.05, h - 0.45);
+    part(GEO.sph, brass, 0.11, 0.11, 0.11, leafW - 0.16, handleY, 0.1);
+    part(GEO.sph, brass, 0.11, 0.11, 0.11, leafW - 0.16, handleY, -0.1);
+    b.mesh(pivot);
+    pivots.push({ pivot, base, s });
   }
+  const doorPos = l.pt(u, 0, dist);
+  const maxAngle = o.maxAngle ?? 1.92; // ~110°: despeja el hueco sin pegar a muebles
+  const door = {
+    pivot: pivots[0].pivot,
+    pivots: pivots.map((p) => p.pivot),
+    position: { x: doorPos[0], z: doorPos[2] },
+    width: w, height: h,
+    isOpen: false, openAmount: 0,
+    locked: !!o.locked,
+    name: o.name || 'puerta',
+    setOpen(t) {
+      const tt = door.locked ? 0 : clamp(t ?? 0, 0, 1);
+      door.openAmount = tt;
+      door.isOpen = tt >= 0.5;
+      for (const p of pivots) p.pivot.rotation.y = p.base + p.s * tt * maxAngle;
+      return door.isOpen;
+    },
+  };
   if (o.number !== undefined) {
     l.texPlane(signTex(String(o.number), 0x33475c, 0xf2e3c6, 2.2), 0.52, 0.24, u + w / 2 + 0.55, baseY + 1.85, dist + 0.04, { fallback: 0x33475c });
   }
@@ -810,6 +940,7 @@ function addDoor(b, theta, u, dist, w, h, o = {}) {
       l.cone(0x2e343b, 0.34, 0.16, lx, baseY + 2.6, dist + 0.16, {});
     }
   }
+  return door;
 }
 
 // Barandilla entre dos puntos del marco local l (x,z), base en y.
@@ -1177,6 +1308,8 @@ export function createTower(opts = {}) {
   const color = opts.color ?? 0xb8c4ce;
   const variant = Math.floor(r() * 3); // 0 cristal, 1 balcones, 2 clásico
   const group = new THREE.Group();
+  const doors = [];
+  const windows = makeWindowRegistry(group);
   const b = new Batch();
   const l = new L(b);
   const lobbyH = 4.4;
@@ -1396,9 +1529,14 @@ export function createTower(opts = {}) {
   for (let i = 0; i < panes; i++) {
     const mx = -glassW / 2 + (i + 0.5) * glassW / panes;
     if (Math.abs(mx) < 1.9) continue; // hueco de puertas
-    l.glassPlane(0xa8d4e8, glassW / panes - 0.14, 3.72, mx, 1.98, depth / 2 - 0.14, {});
+    const pane = new THREE.Mesh(GEO.plane, MAT.glass);
+    pane.scale.set(glassW / panes - 0.14, 3.72, 1);
+    pane.position.set(mx, 1.98, depth / 2 - 0.14);
+    b.mesh(pane);
+    registerPane(windows, pane, mx, 1.98, depth / 2 - 0.14, glassW / panes - 0.14, 3.72, 0);
   }
-  addDoor(b, 0, 0, depth / 2, 3.4, 2.85, { double: true, glass: true, color: 0x2e343b, frame: 0x2e343b });
+  doors.push(addDoor(b, 0, 0, depth / 2, 3.4, 2.85,
+    { double: true, glass: true, color: 0x2e343b, frame: 0x2e343b, locked: true, name: 'lobby' }));
   // marquesina de entrada con tirantes, letrero y escalinata
   l.box(dark, 11.5, 0.32, 4.6, 0, 4.15, depth / 2 + 2.1, { shadow: 'both' });
   l.box(accent, 11.5, 0.5, 0.24, 0, 3.92, depth / 2 + 4.32, {});
@@ -1429,6 +1567,8 @@ export function createTower(opts = {}) {
     colliders: [{ minX: -width / 2, maxX: width / 2, minZ: -depth / 2, maxZ: depth / 2, height }],
     width, depth, height,
     doorPosition: { x: 0, z: depth / 2 },
+    doors, enterable: false,
+    breakWindowAt: makeBreakWindowAt(windows),
   };
 }
 
@@ -1494,6 +1634,8 @@ export function createHouse(opts = {}) {
   const enterable = opts.enterable !== false;
   const color = opts.color ?? 0xf2e3c6;
   const group = new THREE.Group();
+  const doors = [];
+  const windows = makeWindowRegistry(group);
   const b = new Batch();
   const l = new L(b);
   const colliders = [];
@@ -1574,11 +1716,12 @@ export function createHouse(opts = {}) {
 
   // ventanas planta baja (reales) y planta alta (falsas con cortina)
   const winOpts = { frame: trim, curtain: curtainColor, curtainClosed: !enterable, rng: r };
-  addWindow(b, 0, doorX + 1.12, 1.47, depth / 2, 0.56, 1.83, { ...winOpts, mullions: 1, blind: enterable ? 0.4 : false });
+  const frontWinOpts = { ...winOpts, registry: windows }; // cristales del frente rompibles
+  addWindow(b, 0, doorX + 1.12, 1.47, depth / 2, 0.56, 1.83, { ...frontWinOpts, mullions: 1, blind: enterable ? 0.4 : false });
   addWindow(b, 0, -width * 0.08, winY, depth / 2, 3.4, winH,
-    { ...winOpts, shutters: fullPorch ? null : shutterColor, flowerBox: fullPorch ? null : 0x7a4a30 });
-  addWindow(b, 0, width * 0.28, 1.85, depth / 2, 1.7, 1.4, { ...winOpts, frosted: true, blind: 0.65, curtain: null });
-  addWindow(b, 0, width * 0.43, winY, depth / 2, 1.15, 1.4, { ...winOpts, shutters: shutterColor });
+    { ...frontWinOpts, shutters: fullPorch ? null : shutterColor, flowerBox: fullPorch ? null : 0x7a4a30 });
+  addWindow(b, 0, width * 0.28, 1.85, depth / 2, 1.7, 1.4, { ...frontWinOpts, frosted: true, blind: 0.65, curtain: null });
+  addWindow(b, 0, width * 0.43, winY, depth / 2, 1.15, 1.4, { ...frontWinOpts, shutters: shutterColor });
   addWindow(b, Math.PI, width * 0.32, 1.93, depth / 2, 2.7, 1.35, { ...winOpts, blind: enterable ? 0.35 : false, curtain: null });
   addWindow(b, Math.PI, -width * 0.3, winY, depth / 2, 2.9, winH, { ...winOpts, shutters: shutterColor, flowerBox: 0x7a4a30 });
   addWindow(b, Math.PI, -width * 0.44, winY, depth / 2, 1.05, 1.3, { ...winOpts });
@@ -1600,15 +1743,15 @@ export function createHouse(opts = {}) {
     }
   }
 
-  // puertas principal y trasera (hoja abierta si es entrable)
-  addDoor(b, 0, doorX, depth / 2, 1.18, 2.38, {
+  // puertas principal y trasera: cerradas al inicio; bloqueadas si no entrable
+  doors.push(addDoor(b, 0, doorX, depth / 2, 1.18, 2.38, {
     color: accent, frame: trim, lite: true, lantern: true,
-    openAngle: enterable ? 2.72 : 0, number: 12 + Math.floor(r() * 180),
-  });
-  addDoor(b, Math.PI, -backDoorX, depth / 2, 1.1, 2.3, {
+    locked: !enterable, name: 'principal', number: 12 + Math.floor(r() * 180),
+  }));
+  doors.push(addDoor(b, Math.PI, -backDoorX, depth / 2, 1.1, 2.3, {
     color: shade(accent, 0.9), frame: trim, glass: true,
-    openAngle: enterable ? 2.5 : 0,
-  });
+    locked: !enterable, name: 'trasera',
+  }));
   l.texPlane(welcomeTex(), 1.5, 0.95, doorX, 0.52, depth / 2 + 1.05, { rx: -Math.PI / 2, fallback: 0x7a5a3e });
   // buzón y timbre
   l.box(0x33475c, 0.62, 0.34, 0.3, doorX - 1.15, 1.25, depth / 2 + 0.22, { shadow: 'both' });
@@ -1711,7 +1854,6 @@ export function createHouse(opts = {}) {
     l.cyl(trim, 0.34, 2.25, cx, 1.9, depth / 2 + porchD - 0.32, { shadow: 'both' });
     l.torus(shade(trim, 0.9), 0.4, cx, 0.86, depth / 2 + porchD - 0.32, { rx: Math.PI / 2 });
     l.box(trim, 0.54, 0.26, 0.54, cx, 3.08, depth / 2 + porchD - 0.32, {});
-    colBox(colliders, cx, depth / 2 + porchD - 0.32, 0.55, 0.55, 3.2);
   }
   // techo del porche
   uvPlane(b, roofTex(), porchW + 0.9, porchD + 1.05, (porchW + 0.9) / 2.1, (porchD + 1.05) / 2.1,
@@ -1728,6 +1870,11 @@ export function createHouse(opts = {}) {
   addRailing(l, doorX + 1.45, railZ, porchX + porchW / 2 - 0.2, railZ, railY, 0.82, trim);
   addRailing(l, porchX - porchW / 2 + 0.2, depth / 2 + 0.25, porchX - porchW / 2 + 0.2, railZ, railY, 0.82, trim);
   addRailing(l, porchX + porchW / 2 - 0.2, depth / 2 + 0.25, porchX + porchW / 2 - 0.2, railZ, railY, 0.82, trim);
+  // colisionadores de barandilla: mismos tramos, hueco de 2.9 m en la puerta
+  railingCollider(colliders, porchX - porchW / 2 + 0.2, railZ, doorX - 1.45, railZ);
+  railingCollider(colliders, doorX + 1.45, railZ, porchX + porchW / 2 - 0.2, railZ);
+  railingCollider(colliders, porchX - porchW / 2 + 0.2, depth / 2 + 0.25, porchX - porchW / 2 + 0.2, railZ);
+  railingCollider(colliders, porchX + porchW / 2 - 0.2, depth / 2 + 0.25, porchX + porchW / 2 - 0.2, railZ);
   // columpio / mecedoras / macetas del porche
   if (fullPorch) {
     const swX = porchX + porchW * 0.3, swZ = depth / 2 + 1.25;
@@ -1872,7 +2019,6 @@ export function createHouse(opts = {}) {
       treeX + Math.cos(a) * rand(r, 1.1, 1.9), rand(r, 3.5, 5.1), treeZ + Math.sin(a) * rand(r, 1.1, 1.9), {});
   }
   l.torus(0x8a6a48, 1.7, treeX, 0.1, treeZ, { rx: Math.PI / 2 });
-  colBox(colliders, treeX, treeZ, 0.7, 0.7, 3);
   for (let i = 0; i < 4; i++) {
     for (const sx of [-1, 1]) {
       const px = doorX + sx * 1.55, pz = depth / 2 + 3.9 + i * 1.7;
@@ -1921,14 +2067,16 @@ export function createHouse(opts = {}) {
 
   // colisionadores de muros (hueco solo en puertas)
   wallColliders(colliders, 0, depth / 2 - wallT / 2, -width / 2, width / 2,
-    enterable ? [{ u: doorX, w: 1.6 }] : [], height, wallT + 0.12);
+    enterable ? [{ u: doorX, w: 1.32 }] : [], height, wallT + 0.04);
   wallColliders(colliders, Math.PI, depth / 2 - wallT / 2, -width / 2, width / 2,
-    enterable ? [{ u: -backDoorX, w: 1.5 }] : [], height, wallT + 0.12);
-  wallColliders(colliders, Math.PI / 2, width / 2 - wallT / 2, -depth / 2, depth / 2, [], height, wallT + 0.12);
-  wallColliders(colliders, -Math.PI / 2, width / 2 - wallT / 2, -depth / 2, depth / 2, [], height, wallT + 0.12);
+    enterable ? [{ u: -backDoorX, w: 1.24 }] : [], height, wallT + 0.04);
+  wallColliders(colliders, Math.PI / 2, width / 2 - wallT / 2, -depth / 2, depth / 2, [], height, wallT + 0.04);
+  wallColliders(colliders, -Math.PI / 2, width / 2 - wallT / 2, -depth / 2, depth / 2, [], height, wallT + 0.04);
 
   // ============================================================ INTERIOR CASA
   if (enterable) {
+    const fs = clamp(Math.min(width / 17, depth / 16), 0.68, 1);
+    const fk = Math.pow(fs, 3); // isla/comedor/armarios: encogen más o sellan pasillos
     const bedDoorZ = -depth * 0.22, bathDoorZ = depth * 0.1;
     // suelos y techo (visible solo desde dentro: la cámara ve el interior)
     floorPlane(b, woodFloorTex(), innerW, innerD, 0, 0, 0.07, 5.2, { fallback: 0xb07a45 });
@@ -1947,19 +2095,19 @@ export function createHouse(opts = {}) {
     ], paintAccent, { thick: 0.18, interior: paint, interiorBoth: paintAccent, trim });
     addWall(b, 0, innerW, ceilY, partZ, [], paintAccent,
       { thick: 0.18, uMin: partX, uMax: innerW / 2, interior: paintAccent, interiorBoth: paint, trim });
-    addDoor(b, Math.PI / 2, -bedDoorZ, partX + 0.09, 1.28, 2.22,
-      { color: 0xf0e8d8, frame: trim, openAngle: 2.68 });
-    addDoor(b, Math.PI / 2, -bathDoorZ, partX + 0.09, 1.28, 2.22,
-      { color: 0xf0e8d8, frame: trim, openAngle: 2.68 });
+    doors.push(addDoor(b, Math.PI / 2, -bedDoorZ, partX + 0.09, 1.28, 2.22,
+      { color: 0xf0e8d8, frame: trim, name: 'dormitorio', plain: true }));
+    doors.push(addDoor(b, Math.PI / 2, -bathDoorZ, partX + 0.09, 1.28, 2.22,
+      { color: 0xf0e8d8, frame: trim, name: 'bano', plain: true }));
     wallColliders(colliders, Math.PI / 2, partX, -innerD / 2, innerD / 2,
-      [{ u: -bedDoorZ, w: 1.55 }, { u: -bathDoorZ, w: 1.55 }], ceilY, 0.3);
-    wallColliders(colliders, 0, partZ, partX, innerW / 2, [], ceilY, 0.3);
+      [{ u: -bedDoorZ, w: 1.38 }, { u: -bathDoorZ, w: 1.38 }], ceilY, 0.24);
+    wallColliders(colliders, 0, partZ, partX, innerW / 2, [], ceilY, 0.24);
 
     // ---------- recibidor ----------
     const entryX = doorX + 2.6;
     addRug(l, doorX + 0.4, depth / 2 - 1.7, 2.6, 1.7, rugV);
     addTable(l, entryX, innerD / 2 - 0.42, Math.PI, 1.9, 0.5, { height: 0.88, wood: 0x6b4a30, shelf: true });
-    colBox(colliders, entryX, innerD / 2 - 0.42, 1.9, 0.55, 0.95);
+    colBox(colliders, entryX, innerD / 2 - 0.42, 1.9, 0.52, 0.95);
     addMirror(l, entryX, 2.0, innerD / 2 - 0.06, 1.15, 1.25, { ry: Math.PI });
     addPlant(l, entryX - 0.65, innerD / 2 - 0.42, 0.55, { y: 0.97, rng: r });
     l.box(0xc98f4e, 0.42, 0.1, 0.3, entryX + 0.45, 1.0, innerD / 2 - 0.42, { ry: 0.3 }); // bandeja llaves
@@ -1994,13 +2142,13 @@ export function createHouse(opts = {}) {
 
     // ---------- salón ----------
     const livX = -width * 0.11, livZ = depth * 0.24;
-    addRug(l, livX, livZ, 6.9, 4.9, rugV);
-    addSofa(l, livX, livZ + 1.95, Math.PI, 4.7, sofaColor, { rng: r });
-    colBox(colliders, livX, livZ + 1.95, 4.7, 1.15, 1.05);
-    addTV(l, livX, livZ - 2.35, 0, 2.7, Math.floor(r() * 3));
-    colBox(colliders, livX, livZ - 2.35, 3.3, 0.6, 0.75);
-    const coffeeY = addTable(l, livX, livZ + 0.1, 0, 2.1, 1.05, { height: 0.44, wood: 0x7a5236, shelf: true });
-    colBox(colliders, livX, livZ + 0.1, 2.1, 1.05, 0.55);
+    addRug(l, livX, livZ, 6.9 * fs, 4.9 * fs, rugV);
+    addSofa(l, livX, livZ + 1.95, Math.PI, 4.7 * fs, sofaColor, { rng: r });
+    colBox(colliders, livX, livZ + 1.95, 4.7 * fs, 1.08, 1.05);
+    addTV(l, livX, livZ - 2.35, 0, 2.7 * fs, Math.floor(r() * 3));
+    colBox(colliders, livX, livZ - 2.35, 2.7 * fs + 0.58, 0.58, 0.75);
+    const coffeeY = addTable(l, livX, livZ + 0.1, 0, 2.1 * fs, 1.05, { height: 0.44, wood: 0x7a5236, shelf: true });
+    colBox(colliders, livX, livZ + 0.1, 2.1 * fs, 1.05, 0.55);
     l.box(0xd2695a, 0.5, 0.07, 0.36, livX - 0.55, coffeeY + 0.035, livZ, { ry: 0.24 });
     l.box(0x5a8ab0, 0.44, 0.06, 0.32, livX - 0.52, coffeeY + 0.1, livZ + 0.02, { ry: -0.12 });
     l.cyl(0xf2f2f2, 0.17, 0.15, livX + 0.55, coffeeY + 0.075, livZ - 0.18, {}); // taza
@@ -2012,13 +2160,13 @@ export function createHouse(opts = {}) {
       l.sph(pick(r, [0xe67e22, 0xd23b3b, 0xf7c948, 0x9fd356]), 0.17, 0.17, 0.17,
         livX + rand(r, -0.16, 0.24), coffeeY + 0.2 + (i > 3 ? 0.13 : 0), livZ + 0.28 + rand(r, -0.13, 0.13), {});
     }
-    addArmchair(l, livX - 3.6, livZ + 0.7, Math.PI / 2 + 0.42, shade(sofaColor, 1.14), {});
-    colBox(colliders, livX - 3.6, livZ + 0.7, 1.25, 1.25, 1);
-    addTable(l, livX + 3.15, livZ + 1.95, 0, 0.85, 0.85, { round: true, height: 0.62, wood: 0x6b4a30 });
-    addTableLamp(l, livX + 3.15, 0.7, livZ + 1.95, pick(r, [0xf2e3c6, 0xe8b4b8, 0xa8c8dd]));
-    addFloorLamp(l, livX - 3.9, livZ + 2.6, 0xf2e3c6);
-    addBookshelf(l, -innerW / 2 + 0.3, depth * 0.05, Math.PI / 2, 3.4, 2.5, r);
-    colBox(colliders, -innerW / 2 + 0.3, depth * 0.05, 0.55, 3.4, 2.5);
+    addArmchair(l, livX - 3.6 * fs, livZ + 0.7, Math.PI / 2 + 0.42, shade(sofaColor, 1.14), {});
+    colBox(colliders, livX - 3.6 * fs, livZ + 0.7, 1.08, 1.08, 1);
+    addTable(l, livX + 3.15 * fs, livZ + 1.95, 0, 0.85, 0.85, { round: true, height: 0.62, wood: 0x6b4a30 });
+    addTableLamp(l, livX + 3.15 * fs, 0.7, livZ + 1.95, pick(r, [0xf2e3c6, 0xe8b4b8, 0xa8c8dd]));
+    addFloorLamp(l, livX - 3.9 * fs, livZ + 2.6, 0xf2e3c6);
+    addBookshelf(l, -innerW / 2 + 0.3, depth * 0.05, Math.PI / 2, 3.4 * fs, 2.5, r);
+    colBox(colliders, -innerW / 2 + 0.3, depth * 0.05, 0.5, 3.4 * fs, 2.5);
     addPlant(l, partX - 0.85, depth * 0.4, 1.45, { rng: r });
     addArt(l, partX - 0.14, 1.95, depth * 0.24, 1.7, 1.25, artV, { ry: -Math.PI / 2 });
     addArt(l, -width * 0.3, 2.05, innerD / 2 - 0.06, 1.35, 1.0, artV + 1, { ry: Math.PI });
@@ -2072,8 +2220,8 @@ export function createHouse(opts = {}) {
     const backRunLen = width * 0.44;
     kitchenRun(-width * 0.27, -innerD / 2 + 0.42, 0, backRunLen, { upperFrac: 0.55, upperX: -width * 0.1 });
     kitchenRun(-innerW / 2 + 0.42, -depth * 0.26, Math.PI / 2, depth * 0.42, { upperFrac: 0.8 });
-    colBox(colliders, -width * 0.27, -innerD / 2 + 0.42, backRunLen, 0.85, 1);
-    colBox(colliders, -innerW / 2 + 0.42, -depth * 0.26, 0.85, depth * 0.42, 1);
+    colBox(colliders, -width * 0.27, -innerD / 2 + 0.42, backRunLen, 0.82, 1);
+    colBox(colliders, -innerW / 2 + 0.42, -depth * 0.26, 0.82, depth * 0.42, 1);
     // fregadero bajo la ventana trasera + grifo
     const sinkX = -width * 0.32, sinkZ = -innerD / 2 + 0.42;
     l.box(0x596068, 1.15, 0.1, 0.58, sinkX, 0.97, sinkZ, {});
@@ -2121,7 +2269,7 @@ export function createHouse(opts = {}) {
       l.box(pick(r, [0xd23b3b, 0xf7c948, 0x3fae5a, 0xffffff]), 0.13, 0.16, 0.02,
         fridgeX + rand(r, 0.14, 0.62), rand(r, 1.15, 2.15), fridgeZ + 0.51, { rz: rand(r, -0.2, 0.2) });
     }
-    colBox(colliders, fridgeX, fridgeZ, 1.55, 1.0, 2.35);
+    colBox(colliders, fridgeX, fridgeZ, 1.48, 0.96, 2.35);
     // microondas, cafetera, tostadora, utensilios sobre la encimera
     const mwX = -width * 0.44, mwZ = -innerD / 2 + 0.45;
     l.box(0x2e343b, 0.85, 0.52, 0.55, mwX, 1.26, mwZ, {});
@@ -2140,22 +2288,22 @@ export function createHouse(opts = {}) {
     l.sph(0xd23b3b, 0.16, 0.16, 0.16, -width * 0.37, 1.12, -innerD / 2 + 0.82, {});
     l.sph(0x3fae5a, 0.15, 0.15, 0.15, -width * 0.34, 1.11, -innerD / 2 + 0.92, {});
     // isla con taburetes
-    const islX = -width * 0.29, islZ = -depth * 0.235;
-    l.box(cabColor, 3.7, 0.86, 1.15, islX, 0.47, islZ, { shadow: 'both' });
+    const islX = -innerW / 2 + 1.88 + 1.975 * fk, islZ = -depth * 0.235;
+    l.box(cabColor, 3.7 * fk, 0.86, 1.15, islX, 0.47, islZ, { shadow: 'both' });
     sIslandPanels(l, islX, islZ, cabColor);
     function sIslandPanels(ll, ix, iz, cc) {
       for (let i = 0; i < 4; i++) {
-        const px = ix - 1.35 + i * 0.9;
-        ll.box(shade(cc, 1.1), 0.78, 0.62, 0.035, px, 0.48, iz + 0.59, {});
+        const px = ix + (-1.35 + i * 0.9) * fk;
+        ll.box(shade(cc, 1.1), 0.78 * fk, 0.62, 0.035, px, 0.48, iz + 0.59, {});
         ll.cyl(0xc9a86a, 0.03, 0.3, px, 0.74, iz + 0.63, { rz: Math.PI / 2 });
-        ll.box(shade(cc, 0.92), 0.78, 0.62, 0.035, px, 0.48, iz - 0.59, {});
+        ll.box(shade(cc, 0.92), 0.78 * fk, 0.62, 0.035, px, 0.48, iz - 0.59, {});
       }
     }
-    l.texBox(marbleTex(), 3.95, 0.09, 1.5, islX, 0.95, islZ, { fallback: 0xeceae6 });
-    colBox(colliders, islX, islZ, 3.95, 1.5, 1);
-    for (let i = 0; i < 3; i++) addStool(l, islX - 1.25 + i * 1.25, islZ + 1.25, pick(r, [0xc98f4e, 0x5a7d9a, 0x8c5a6b]));
-    addPendant(l, islX - 1.1, islZ, ceilY, 0.95, 0x2e343b);
-    addPendant(l, islX + 1.1, islZ, ceilY, 0.95, 0x2e343b);
+    l.texBox(marbleTex(), 3.95 * fk, 0.09, 1.5, islX, 0.95, islZ, { fallback: 0xeceae6 });
+    colBox(colliders, islX, islZ, 3.95 * fk, 1.5, 1);
+    for (let i = 0; i < 3; i++) addStool(l, islX + (-1.25 + i * 1.25) * fk, islZ + 1.25, pick(r, [0xc98f4e, 0x5a7d9a, 0x8c5a6b]));
+    addPendant(l, islX - 1.1 * fk, islZ, ceilY, 0.95, 0x2e343b);
+    addPendant(l, islX + 1.1 * fk, islZ, ceilY, 0.95, 0x2e343b);
     l.cyl(0xc98f4e, 0.6, 0.18, islX + 0.9, 1.09, islZ, {});
     for (let i = 0; i < 6; i++) l.sph(pick(r, [0xe67e22, 0xf7c948, 0x9fd356]), 0.19, 0.19, 0.19,
       islX + 0.9 + rand(r, -0.2, 0.2), 1.24 + (i > 3 ? 0.15 : 0), islZ + rand(r, -0.16, 0.16), {});
@@ -2163,12 +2311,12 @@ export function createHouse(opts = {}) {
     l.box(0xd2695a, 0.57, 0.03, 0.44, islX - 1.1, 1.05, islZ - 0.08, { rx: -0.5 });
 
     // ---------- comedor ----------
-    const dinX = -width * 0.06, dinZ = -depth * 0.21;
-    addRug(l, dinX, dinZ, 4.9, 3.6, artV + 1);
-    const dinY = addTable(l, dinX, dinZ, 0, 3.3, 1.75, { height: 0.78, wood: 0x7a5236 });
-    colBox(colliders, dinX, dinZ, 3.3, 1.75, 0.85);
+    const dinX = -width * 0.06 + (1 - fk) * 0.9, dinZ = -depth * 0.21;
+    addRug(l, dinX, dinZ, 4.9 * fk, 3.6 * fk, artV + 1);
+    const dinY = addTable(l, dinX, dinZ, 0, 3.3 * fk, 1.75, { height: 0.78, wood: 0x7a5236 });
+    colBox(colliders, dinX, dinZ, 3.3 * fk, 1.75, 0.85);
     for (let i = 0; i < 3; i++) {
-      const cx = dinX - 1.15 + i * 1.15;
+      const cx = dinX + (-1.15 + i * 1.15) * fk;
       addChair(l, cx, dinZ + 1.42, Math.PI, pick(r, [0xe8ddc8, 0xd9c8a8, 0xb8c8b0]), {});
       addChair(l, cx, dinZ - 1.42, 0, pick(r, [0xe8ddc8, 0xd9c8a8, 0xb8c8b0]), {});
       for (const sz of [-1, 1]) {
@@ -2178,8 +2326,8 @@ export function createHouse(opts = {}) {
         l.cyl(0xbfe0ee, 0.11, 0.18, cx + 0.3, dinY + 0.1, dinZ + sz * 0.42, {});
       }
     }
-    addChair(l, dinX - 2.15, dinZ, Math.PI / 2, 0xe8ddc8, { arms: true });
-    addChair(l, dinX + 2.15, dinZ, -Math.PI / 2, 0xe8ddc8, { arms: true });
+    addChair(l, dinX - 2.15 * fk, dinZ, Math.PI / 2, 0xe8ddc8, { arms: true });
+    addChair(l, dinX + 2.15 * fk, dinZ, -Math.PI / 2, 0xe8ddc8, { arms: true });
     l.cyl(0x5a8ab0, 0.3, 0.5, dinX, dinY + 0.25, dinZ, {}); // jarrón
     for (let i = 0; i < 7; i++) {
       const a = r() * Math.PI * 2;
@@ -2190,19 +2338,22 @@ export function createHouse(opts = {}) {
     }
     addPendant(l, dinX - 0.85, dinZ, ceilY, 0.85, 0xc9a86a, { globe: true });
     addPendant(l, dinX + 0.85, dinZ, ceilY, 0.85, 0xc9a86a, { globe: true });
-    // aparador contra el tabique + arte
+    // aparador contra el tabique + arte (omitido en casas muy pequeñas:
+    // sellaría el pasillo hacia la puerta del dormitorio)
     const sideX = partX - 0.42, sideZ = -depth * 0.02;
-    l.box(0x6b4a30, 0.55, 0.95, 2.4, sideX, 0.52, sideZ, { shadow: 'both' });
-    l.box(0x8a623e, 0.62, 0.07, 2.54, sideX, 1.03, sideZ, {});
-    for (let i = 0; i < 3; i++) {
-      l.box(0x7a5236, 0.04, 0.72, 0.64, sideX - 0.29, 0.52, sideZ - 0.75 + i * 0.75, {});
-      l.sph(0xc9a86a, 0.06, 0.06, 0.06, sideX - 0.33, 0.52, sideZ - 0.75 + i * 0.75, {});
+    if (fs >= 0.92) {
+      l.box(0x6b4a30, 0.55, 0.95, 2.4, sideX, 0.52, sideZ, { shadow: 'both' });
+      l.box(0x8a623e, 0.62, 0.07, 2.54, sideX, 1.03, sideZ, {});
+      for (let i = 0; i < 3; i++) {
+        l.box(0x7a5236, 0.04, 0.72, 0.64, sideX - 0.29, 0.52, sideZ - 0.75 + i * 0.75, {});
+        l.sph(0xc9a86a, 0.06, 0.06, 0.06, sideX - 0.33, 0.52, sideZ - 0.75 + i * 0.75, {});
+      }
+      colBox(colliders, sideX, sideZ, 0.62, 2.4, 1.05);
+      addPlant(l, sideX, sideZ + 0.85, 0.6, { y: 1.07, rng: r });
+      l.cyl(0xc9a86a, 0.16, 0.42, sideX, 1.28, sideZ - 0.85, {});
+      l.glowSph(0xffe9bb, 0.13, 0.2, 0.13, sideX, 1.56, sideZ - 0.85, {});
     }
-    colBox(colliders, sideX, sideZ, 0.65, 2.4, 1.05);
     addArt(l, partX - 0.14, 2.05, sideZ, 1.9, 1.3, artV + 2, { ry: -Math.PI / 2 });
-    addPlant(l, sideX, sideZ + 0.85, 0.6, { y: 1.07, rng: r });
-    l.cyl(0xc9a86a, 0.16, 0.42, sideX, 1.28, sideZ - 0.85, {});
-    l.glowSph(0xffe9bb, 0.13, 0.2, 0.13, sideX, 1.56, sideZ - 0.85, {});
     // pasillo: alfombra larga y apliques
     addRug(l, partX - 1.15, depth * 0.02, 1.5, depth * 0.62, rugV + 3);
     for (const az of [-depth * 0.16, depth * 0.3]) {
@@ -2212,7 +2363,7 @@ export function createHouse(opts = {}) {
 
     // ---------- dormitorio ----------
     const bedX = width * 0.3, bedZ = -innerD / 2 + 2.15;
-    const bedW = 2.75, bedL = 3.9;
+    const bedW = 2.75 * fs, bedL = 3.9;
     addRug(l, bedX, bedZ + 0.5, 4.6, 5.2, rugV);
     const bedWood = 0x6b4a30;
     l.box(bedWood, bedW + 0.24, 0.42, bedL, bedX, 0.32, bedZ, { shadow: 'both' }); // base
@@ -2241,12 +2392,12 @@ export function createHouse(opts = {}) {
       l.sph(0xc9a86a, 0.06, 0.06, 0.06, nx, 0.52, nz + 0.36, {});
       addTableLamp(l, nx, 0.75, nz - 0.08, pick(r, [0xf2e3c6, 0xe8b4b8]));
       l.box(pick(r, [0xd2695a, 0x5a8ab0]), 0.36, 0.06, 0.27, nx + sx * 0.12, 0.79, nz + 0.18, { ry: rand(r, -0.4, 0.4) });
-      colBox(colliders, nx, nz, 0.9, 0.68, 0.8);
+      colBox(colliders, nx, nz, 0.88, 0.66, 0.8);
     }
     l.box(0x22262b, 0.3, 0.16, 0.08, bedX - bedW / 2 - 0.62, 0.84, bedZ - bedL / 2 + 0.82, {}); // despertador
     l.glowPlane(0xff7a5c, 0.24, 0.1, bedX - bedW / 2 - 0.62, 0.84, bedZ - bedL / 2 + 0.87, {});
     // armario empotrado con espejo en pared derecha
-    const wardZ = -depth * 0.24, wardLen = 4.9;
+    const wardZ = -depth * 0.24, wardLen = 4.9 * fk;
     l.box(0xe8ddc8, 0.78, 2.72, wardLen, innerW / 2 - 0.42, 1.36, wardZ, { shadow: 'both' });
     l.box(0xd8c8a8, 0.88, 0.16, wardLen + 0.16, innerW / 2 - 0.42, 2.8, wardZ, {});
     for (let i = 0; i < 4; i++) {
@@ -2260,16 +2411,16 @@ export function createHouse(opts = {}) {
       }
       l.cyl(0xc9a86a, 0.04, 0.55, innerW / 2 - 0.9, 1.3, dz + wardLen / 8 - 0.12, {});
     }
-    colBox(colliders, innerW / 2 - 0.42, wardZ, 0.9, wardLen, 2.72);
+    colBox(colliders, innerW / 2 - 0.42, wardZ, 0.82, wardLen, 2.72);
     // cómoda + espejo + escritorio
     const dressX = partX + 0.5, dressZ = -depth * 0.36;
-    l.box(bedWood, 0.62, 1.05, 2.7, dressX, 0.58, dressZ, { shadow: 'both' });
-    l.box(shade(bedWood, 1.14), 0.7, 0.07, 2.84, dressX, 1.14, dressZ, {});
+    l.box(bedWood, 0.62, 1.05, 2.7 * fk, dressX, 0.58, dressZ, { shadow: 'both' });
+    l.box(shade(bedWood, 1.14), 0.7, 0.07, 2.84 * fk, dressX, 1.14, dressZ, {});
     for (let i = 0; i < 3; i++) for (let j = 0; j < 2; j++) {
-      l.box(shade(bedWood, 0.88), 0.04, 0.4, 0.78, dressX + 0.33, 0.36 + j * 0.48, dressZ - 0.88 + i * 0.88, {});
-      l.sph(0xc9a86a, 0.055, 0.055, 0.055, dressX + 0.37, 0.36 + j * 0.48, dressZ - 0.88 + i * 0.88, {});
+      l.box(shade(bedWood, 0.88), 0.04, 0.4, 0.78 * fk, dressX + 0.33, 0.36 + j * 0.48, dressZ + (-0.88 + i * 0.88) * fk, {});
+      l.sph(0xc9a86a, 0.055, 0.055, 0.055, dressX + 0.37, 0.36 + j * 0.48, dressZ + (-0.88 + i * 0.88) * fk, {});
     }
-    colBox(colliders, dressX, dressZ, 0.72, 2.8, 1.15);
+    colBox(colliders, dressX, dressZ, 0.72, 2.8 * fk, 1.15);
     addMirror(l, partX + 0.14, 2.1, dressZ, 1.5, 1.15, { ry: Math.PI / 2 });
     addPlant(l, dressX, dressZ + 1.05, 0.58, { y: 1.18, rng: r });
     l.box(0xe86a92, 0.34, 0.12, 0.26, dressX, 1.24, dressZ - 0.9, { ry: 0.2 }); // joyero
@@ -2299,10 +2450,10 @@ export function createHouse(opts = {}) {
     l.plane(bathTileCol, width / 2 - partX, 1.45, (partX + width / 2) / 2, 0.78, partZ + 0.16, {});
     l.box(0x8fb4ba, 0.06, 0.09, depth / 2 - partZ, innerW / 2 - 0.05, 1.54, (partZ + depth / 2) / 2, {});
     // bañera exenta ovalada
-    const tubX = width * 0.36, tubZ = depth * 0.3;
-    l.cyl(0xf8f6f0, 1.55, 0.72, tubX, 0.44, tubZ, { dz: 2.9, shadow: 'both' });
-    l.cyl(0xd8e8ec, 1.34, 0.1, tubX, 0.78, tubZ, { dz: 2.68 });
-    l.cyl(0x9fd3e8, 1.22, 0.06, tubX, 0.76, tubZ, { dz: 2.52 });
+    const tubX = width * 0.38, tubZ = depth * 0.3;
+    l.cyl(0xf8f6f0, 1.55 * fs, 0.72, tubX, 0.44, tubZ, { dz: 2.9 * fs, shadow: 'both' });
+    l.cyl(0xd8e8ec, 1.34 * fs, 0.1, tubX, 0.78, tubZ, { dz: 2.68 * fs });
+    l.cyl(0x9fd3e8, 1.22 * fs, 0.06, tubX, 0.76, tubZ, { dz: 2.52 * fs });
     for (let i = 0; i < 9; i++) { // espuma
       l.sph(0xffffff, rand(r, 0.2, 0.4), 0.16, rand(r, 0.2, 0.4),
         tubX + rand(r, -0.42, 0.42), 0.84, tubZ + rand(r, -1.0, 1.0), {});
@@ -2316,7 +2467,7 @@ export function createHouse(opts = {}) {
     l.sph(0xf7c948, 0.24, 0.2, 0.3, tubX + 0.3, 0.88, tubZ + 0.7, {}); // patito
     l.sph(0xf7c948, 0.17, 0.17, 0.17, tubX + 0.3, 1.02, tubZ + 0.82, {});
     l.cone(0xe67e22, 0.13, 0.16, tubX + 0.3, 1.0, tubZ + 0.97, { rx: Math.PI / 2 });
-    colBox(colliders, tubX, tubZ, 1.7, 3.05, 0.85);
+    colBox(colliders, tubX, tubZ, 1.6 * fs, 2.95 * fs, 0.85);
     addRug(l, tubX - 1.35, tubZ, 1.1, 2.6, 2);
     // ducha acristalada en esquina
     const shX = innerW / 2 - 1.05, shZ = partZ + 1.25;
@@ -2399,6 +2550,8 @@ export function createHouse(opts = {}) {
   return {
     group, colliders, width, depth, height,
     doorPosition: { x: doorX, z: depth / 2 },
+    doors, enterable,
+    breakWindowAt: makeBreakWindowAt(windows),
   };
 }
 
@@ -2425,6 +2578,8 @@ export function createShop(opts = {}) {
   const [brand, brandFg] = palettes[kind];
   const color = opts.color ?? 0xf2e3c6;
   const group = new THREE.Group();
+  const doors = [];
+  const windows = makeWindowRegistry(group);
   const b = new Batch();
   const l = new L(b);
   const colliders = [];
@@ -2502,8 +2657,8 @@ export function createShop(opts = {}) {
   }
   addWindow(b, Math.PI, -width * 0.18, 2.75, depth / 2, 3.2, 1.3, { frame: 0x2e343b, blind: 0.55, rng: r });
   addWindow(b, Math.PI, width * 0.12, 2.85, depth / 2, 2.0, 1.1, { frame: 0x2e343b, frosted: true, rng: r });
-  addDoor(b, Math.PI, width * 0.34, depth / 2, 1.15, 2.3,
-    { color: 0x596068, frame: trim, openAngle: enterable ? 2.45 : 0 });
+  doors.push(addDoor(b, Math.PI, width * 0.34, depth / 2, 1.15, 2.3,
+    { color: 0x596068, frame: trim, locked: !enterable, name: 'servicio' }));
 
   // ---------- escaparate ----------
   for (const sx of [-1, 1]) {
@@ -2517,20 +2672,27 @@ export function createShop(opts = {}) {
     }
     l.box(0x2e343b, cw, 0.12, 0.18, cx, 2.72, depth / 2 - 0.14, {});
     for (let i = 0; i < panes; i++) {
-      l.glassPlane(0xa8d4e8, cw / panes - 0.12, 3.02, cx - cw / 2 + (i + 0.5) * cw / panes, 2.0, depth / 2 - 0.16, {});
+      const px = cx - cw / 2 + (i + 0.5) * cw / panes;
+      const pane = new THREE.Mesh(GEO.plane, MAT.glass);
+      pane.scale.set(cw / panes - 0.12, 3.02, 1);
+      pane.position.set(px, 2.0, depth / 2 - 0.16);
+      b.mesh(pane);
+      registerPane(windows, pane, px, 2.0, depth / 2 - 0.16, cw / panes - 0.12, 3.02, 0);
     }
-    // plataforma de exhibición tras el cristal
+    // plataforma de exhibición tras el cristal (mueble grande: con colisionador)
     l.box(0xf0ece2, cw - 0.5, 0.42, 1.5, cx, 0.24, depth / 2 - 1.25, { shadow: 'both' });
     l.box(brand, cw - 0.5, 0.09, 1.54, cx, 0.48, depth / 2 - 1.25, {});
+    if (enterable) colBox(colliders, cx, depth / 2 - 1.25, cw - 0.5, 1.5, 0.55);
   }
-  addDoor(b, 0, doorX, depth / 2, 2.3, 3.05, {
+  doors.unshift(addDoor(b, 0, doorX, depth / 2, 2.3, 3.05, {
     double: true, glass: true, color: 0x2e343b, frame: 0x2e343b,
-    openAngle: enterable ? 1.95 : 0, openLeaf: 0,
-  });
+    locked: !enterable, name: 'principal', maxAngle: 1.78,
+  }));
   l.box(0x2e343b, 2.7, 0.55, 0.3, doorX, 3.32, depth / 2 - 0.1, {});
   l.glassPlane(0xa8d4e8, 2.3, 0.42, doorX, 3.32, depth / 2 - 0.12, {});
-  l.texPlane(signTex('ABIERTO', 0x1e8a5a, 0xffffff), 1.35, 0.34, doorX + 2.15, 2.15, depth / 2 - 0.3,
-    { glow: true, fallback: 0x1e8a5a });
+  l.texPlane(signTex(enterable ? 'ABIERTO' : 'CERRADO', enterable ? 0x1e8a5a : 0xc0392b, 0xffffff),
+    1.35, 0.34, doorX + 2.15, 2.15, depth / 2 - 0.3,
+    { glow: true, fallback: enterable ? 0x1e8a5a : 0xc0392b });
   l.texPlane(posterTex(kind === 'food' ? '¡NUEVO!' : kind === 'gym' ? 'ENTRENA' : 'OFERTA',
     kind === 'food' ? 'pruébalo hoy' : kind === 'gym' ? 'sin matrícula' : 'hasta -50%', brand, brandFg),
     1.25, 1.85, -width * 0.4, 2.05, depth / 2 - 0.34, { fallback: brand });
@@ -2665,7 +2827,6 @@ export function createShop(opts = {}) {
     }
     l.sph(0xc9a86a, 0.34, 0.34, 0.34, px, 2.62, pz, {});
     l.cyl(0x2e343b, 0.56, 0.14, px, 2.42, pz, {});
-    colBox(colliders, px, pz, 0.6, 0.6, 2.6);
   } else if (kind === 'books') {
     // carrito de libros de segunda mano
     const cx = doorX - 3.6, cz = depth / 2 + 2.6;
@@ -2694,14 +2855,14 @@ export function createShop(opts = {}) {
 
   // colisionadores de muros
   wallColliders(colliders, 0, depth / 2 - wallT / 2, -width / 2, width / 2,
-    enterable ? [{ u: doorX, w: 2.45 }] : [], height, wallT + 0.14);
+    enterable ? [{ u: doorX, w: 2.36 }] : [], height, wallT + 0.04);
   wallColliders(colliders, Math.PI, depth / 2 - wallT / 2, -width / 2, width / 2,
-    enterable ? [{ u: width * 0.34, w: 1.6 }] : [], height, wallT + 0.14);
-  wallColliders(colliders, Math.PI / 2, width / 2 - wallT / 2, -depth / 2, depth / 2, [], height, wallT + 0.14);
-  wallColliders(colliders, -Math.PI / 2, width / 2 - wallT / 2, -depth / 2, depth / 2, [], height, wallT + 0.14);
+    enterable ? [{ u: width * 0.34, w: 1.28 }] : [], height, wallT + 0.04);
+  wallColliders(colliders, Math.PI / 2, width / 2 - wallT / 2, -depth / 2, depth / 2, [], height, wallT + 0.04);
+  wallColliders(colliders, -Math.PI / 2, width / 2 - wallT / 2, -depth / 2, depth / 2, [], height, wallT + 0.04);
 
   // ============================================================ INTERIOR TIENDA
-  {
+  if (enterable) {
     const floorTexByKind = {
       retail: () => tileTex('retailFloor', 0xe4e0d4, '#b8b2a2', 6),
       pharmacy: () => tileTex('pharmFloor', 0xf2f4f2, '#b9cdc2', 7),
@@ -2805,7 +2966,7 @@ export function createShop(opts = {}) {
         s.cyl(0x8a8f96, 0.04, 0.8, dx + length / doors / 2 - 0.18, 1.15, 0.52, {});
       }
       s.glowBox(0xbfe8ff, length - 0.3, 0.06, 0.06, 0, 2.14, 0.46, {});
-      colIf(x, z, length, 0.95, 2.3, ry);
+      colIf(x, z, length, 0.92, 2.3, ry);
     };
     const crateStack = (x, z, ry, label) => {
       const s = l.sub(x, 0, z, ry);
@@ -2840,27 +3001,27 @@ export function createShop(opts = {}) {
         s.box(0xd23b3b, 0.62, 0.14, 0.46, -2.35, 0.16 + i * 0.15, 0.75, {});
         s.box(0x8c2b2b, 0.66, 0.05, 0.5, -2.35, 0.24 + i * 0.15, 0.75, {});
       }
-      colIf(x, z, 5.6, 1.35, 1.1, ry);
+      colIf(x + Math.cos(ry) * 0.7, z - Math.sin(ry) * 0.7, 5.05, 1.2, 1.1, ry);
     };
 
     if (kind === 'retail' || kind === 'pharmacy') {
       // estanterías perimetrales y góndolas con pasillos
       addShelfUnit(l, -innerW / 2 + 0.48, -depth * 0.08, Math.PI / 2, depth * 0.58, 2.5, r,
         { accent: brand, label: kind === 'pharmacy' ? 'CUIDADO' : 'DESPENSA', textureOnly: !detail });
-      colIf(-innerW / 2 + 0.48, -depth * 0.08, 0.75, depth * 0.58, 2.5);
+      colIf(-innerW / 2 + 0.48, -depth * 0.08, 0.68, depth * 0.58, 2.5);
       fridgeCase(innerW / 2 - 0.55, -depth * 0.14, -Math.PI / 2, depth * 0.5);
       addShelfUnit(l, -width * 0.1, -innerD / 2 + 0.5, 0, width * 0.36, 2.5, r,
         { accent: brand, label: kind === 'pharmacy' ? 'VITAMINAS' : 'OFERTAS', textureOnly: !detail });
-      colIf(-width * 0.1, -innerD / 2 + 0.5, width * 0.36, 0.75, 2.5);
+      colIf(-width * 0.1, -innerD / 2 + 0.5, width * 0.36, 0.68, 2.5);
       addShelfUnit(l, width * 0.26, -innerD / 2 + 0.5, 0, width * 0.3, 2.5, r,
         { accent: shade(brand, 0.85), label: kind === 'pharmacy' ? 'DERMO' : 'HOGAR', textureOnly: !detail });
-      colIf(width * 0.26, -innerD / 2 + 0.5, width * 0.3, 0.75, 2.5);
+      colIf(width * 0.26, -innerD / 2 + 0.5, width * 0.3, 0.68, 2.5);
       for (const gx of [-width * 0.24, width * 0.24]) {
         addShelfUnit(l, gx - 0.36, -depth * 0.1, Math.PI / 2, depth * 0.46, 1.85, r,
           { accent: brand, textureOnly: !detail });
         addShelfUnit(l, gx + 0.36, -depth * 0.1, -Math.PI / 2, depth * 0.46, 1.85, r,
           { accent: shade(brand, 0.85), textureOnly: !detail });
-        colIf(gx, -depth * 0.1, 1.5, depth * 0.46, 1.9);
+        colIf(gx, -depth * 0.1, 1.42, depth * 0.46, 1.9);
         // cartel colgante de pasillo
         l.cyl(0x596068, 0.035, 0.8, gx, ceilY - 0.4, depth * 0.16, {});
         l.texPlane(signTex(gx < 0 ? 'ALIMENTOS' : 'HOGAR Y MÁS', brand, brandFg), 2.6, 0.55,
@@ -2948,7 +3109,7 @@ export function createShop(opts = {}) {
       // estantería de tazas/productos y nevera de bebidas
       addShelfUnit(l, -innerW / 2 + 0.48, -depth * 0.18, Math.PI / 2, depth * 0.42, 2.3, r,
         { accent: brand, label: 'PARA LLEVAR', textureOnly: !detail });
-      colIf(-innerW / 2 + 0.48, -depth * 0.18, 0.75, depth * 0.42, 2.3);
+      colIf(-innerW / 2 + 0.48, -depth * 0.18, 0.68, depth * 0.42, 2.3);
       fridgeCase(innerW / 2 - 0.55, -depth * 0.2, -Math.PI / 2, depth * 0.36);
       // mesas, sillas y reservados
       const tableSpots = [[-0.3, 0.28], [-0.11, 0.3], [0.13, 0.29], [0.31, 0.27],
@@ -3063,6 +3224,7 @@ export function createShop(opts = {}) {
           innerW / 2 - 1.0, 0.5 + Math.floor(i / 2) * 0.82, depth * 0.02 + (i % 2) * 1.0, {});
       }
       l.box(0x596068, 0.6, 2.15, 1.9, innerW / 2 - 0.35, 1.08, depth * 0.07, { shadow: 'both' });
+      colIf(innerW / 2 - 0.35, depth * 0.07, 0.64, 1.9, 2.15);
       const lockZ = -innerD / 2 + 0.45;
       l.box(0x5a7d9a, width * 0.52, 2.25, 0.65, width * 0.02, 1.13, lockZ, { shadow: 'both' });
       for (let i = 0; i < 10; i++) {
@@ -3072,24 +3234,24 @@ export function createShop(opts = {}) {
         for (let v = 0; v < 3; v++) l.box(0x3f5a73, width * 0.032, 0.045, 0.055, lx, 2.02 - v * 0.13, lockZ + 0.35, {});
         l.sph(0xd8dde2, 0.06, 0.06, 0.06, lx + width * 0.016, 1.35, lockZ + 0.4, {});
       }
-      colIf(width * 0.02, lockZ, width * 0.52, 0.8, 2.25);
+      colIf(width * 0.02, lockZ, width * 0.52, 0.72, 2.25);
       addCounter(l, width * 0.34, depth * 0.36, Math.PI, 4.4, { color: 0x22262b, accent: 0xe63b3b, register: true });
       colIf(width * 0.34, depth * 0.36, 4.4, 0.95, 1.1);
       l.cyl(0xd8dde2, 0.5, 1.15, width * 0.42, 0.58, -depth * 0.05, {}); // fuente de agua
       l.cyl(0x9fd3e8, 0.42, 0.62, width * 0.42, 1.48, -depth * 0.05, {});
     } else if (kind === 'books') {
       addBookshelf(l, -innerW / 2 + 0.32, -depth * 0.12, Math.PI / 2, depth * 0.62, 3.1, r, { textureOnly: !detail });
-      colIf(-innerW / 2 + 0.32, -depth * 0.12, 0.6, depth * 0.62, 3.1);
+      colIf(-innerW / 2 + 0.32, -depth * 0.12, 0.52, depth * 0.62, 3.1);
       addBookshelf(l, innerW / 2 - 0.32, -depth * 0.12, -Math.PI / 2, depth * 0.62, 3.1, r, { textureOnly: !detail });
-      colIf(innerW / 2 - 0.32, -depth * 0.12, 0.6, depth * 0.62, 3.1);
+      colIf(innerW / 2 - 0.32, -depth * 0.12, 0.52, depth * 0.62, 3.1);
       addBookshelf(l, -width * 0.07, -innerD / 2 + 0.32, 0, width * 0.36, 3.1, r, { textureOnly: !detail });
-      colIf(-width * 0.07, -innerD / 2 + 0.32, width * 0.36, 0.6, 3.1);
+      colIf(-width * 0.07, -innerD / 2 + 0.32, width * 0.36, 0.52, 3.1);
       addBookshelf(l, width * 0.28, -innerD / 2 + 0.32, 0, width * 0.3, 3.1, r, { textureOnly: !detail });
-      colIf(width * 0.28, -innerD / 2 + 0.32, width * 0.3, 0.6, 3.1);
+      colIf(width * 0.28, -innerD / 2 + 0.32, width * 0.3, 0.52, 3.1);
       for (const gx of [-width * 0.22, width * 0.22]) {
         addBookshelf(l, gx - 0.28, -depth * 0.08, Math.PI / 2, depth * 0.42, 2.0, r, { textureOnly: !detail });
         addBookshelf(l, gx + 0.28, -depth * 0.08, -Math.PI / 2, depth * 0.42, 2.0, r, { textureOnly: !detail });
-        colIf(gx, -depth * 0.08, 1.15, depth * 0.42, 2.0);
+        colIf(gx, -depth * 0.08, 1.04, depth * 0.42, 2.0);
       }
       // mesas de lectura con lámparas verdes
       for (const [fx, fz] of [[-0.24, 0.3], [0.2, 0.31], [0, 0.08]]) {
@@ -3112,7 +3274,9 @@ export function createShop(opts = {}) {
         }
       }
       addArmchair(l, -width * 0.38, depth * 0.36, Math.PI / 2 + 0.5, 0x8c5a4a, {});
+      colIf(-width * 0.38, depth * 0.36, 1.08, 1.08, 1);
       addArmchair(l, width * 0.38, depth * 0.36, -Math.PI / 2 - 0.5, 0x3f5a4a, {});
+      colIf(width * 0.38, depth * 0.36, 1.08, 1.08, 1);
       addFloorLamp(l, -width * 0.42, depth * 0.28, 0xf2e3c6);
       // escalera de biblioteca
       const ladX = -innerW / 2 + 1.05, ladZ = -depth * 0.3;
@@ -3149,22 +3313,25 @@ export function createShop(opts = {}) {
       rack(-width * 0.26, depth * 0.16, Math.PI / 2, depth * 0.44);
       rack(width * 0.26, depth * 0.16, Math.PI / 2, depth * 0.44);
       rack(-width * 0.26, -depth * 0.28, Math.PI / 2, depth * 0.34);
-      rack(width * 0.26, -depth * 0.16, Math.PI / 2, depth * 0.3);
-      rack(0, -depth * 0.34, 0, width * 0.4);
+      const shopS = clamp(Math.min(width / 26, depth / 22), 0.7, 1);
+      rack(width * 0.26, -depth * 0.16 + (1 - shopS) * 2.2, Math.PI / 2, depth * 0.3 * shopS);
+      rack(0, -depth * 0.34, 0, width * 0.4 * shopS);
       // estanterías de ropa doblada y zapatos
       addShelfUnit(l, -innerW / 2 + 0.48, -depth * 0.05, Math.PI / 2, depth * 0.5, 2.4, r,
         { accent: brand, label: 'NUEVA TEMPORADA', textureOnly: !detail });
-      colIf(-innerW / 2 + 0.48, -depth * 0.05, 0.75, depth * 0.5, 2.4);
+      colIf(-innerW / 2 + 0.48, -depth * 0.05, 0.68, depth * 0.5, 2.4);
       addShelfUnit(l, innerW / 2 - 0.48, -depth * 0.05, -Math.PI / 2, depth * 0.5, 2.4, r,
         { accent: brand, label: 'CALZADO', textureOnly: !detail });
-      colIf(innerW / 2 - 0.48, -depth * 0.05, 0.75, depth * 0.5, 2.4);
-      // maniquíes en plataforma central y escaparate
-      l.box(0xf0ece2, 5.2, 0.32, 2.6, 0, 0.18, depth * 0.3, { shadow: 'both' });
-      l.box(brand, 5.2, 0.08, 2.6, 0, 0.38, depth * 0.3, {});
-      mannequin(-1.7, depth * 0.3, 0.25, 0xe86a92, { y: 0.42, skirt: true });
-      mannequin(0, depth * 0.3, 0, 0x33475c, { y: 0.42 });
-      mannequin(1.7, depth * 0.3, -0.25, 0xf7c948, { y: 0.42, hair: 0x22262b });
-      colIf(0, depth * 0.3, 5.3, 2.7, 1.2);
+      colIf(innerW / 2 - 0.48, -depth * 0.05, 0.68, depth * 0.5, 2.4);
+      // maniquíes en plataforma central y escaparate (sin sellar la entrada:
+      // queda pasillo entre plataforma y plataformas del escaparate)
+      const platZ = depth * 0.24, platS = shopS;
+      l.box(0xf0ece2, 5.2 * platS, 0.32, 2.6 * platS, 0, 0.18, platZ, { shadow: 'both' });
+      l.box(brand, 5.2 * platS, 0.08, 2.6 * platS, 0, 0.38, platZ, {});
+      mannequin(-1.7 * platS, platZ, 0.25, 0xe86a92, { y: 0.42, skirt: true });
+      mannequin(0, platZ, 0, 0x33475c, { y: 0.42 });
+      mannequin(1.7 * platS, platZ, -0.25, 0xf7c948, { y: 0.42, hair: 0x22262b });
+      colIf(0, platZ, 5.3 * platS, 2.7 * platS, 1.2);
       mannequin(-width * 0.3, depth / 2 - 1.25, 0.15, 0x5a8ab0, { y: 0.52 });
       mannequin(-width * 0.18, depth / 2 - 1.25, -0.1, 0xd2695a, { y: 0.52, skirt: true });
       mannequin(width * 0.24, depth / 2 - 1.25, 0.1, 0x3fae8a, { y: 0.52 });
@@ -3180,10 +3347,11 @@ export function createShop(opts = {}) {
         addMirror(l, fx, 1.55, fz - 0.95, 0.95, 1.9, {});
         l.box(0x8a623e, 0.85, 0.45, 0.5, fx + 0.62, 0.24, fz - 0.55, {});
       }
-      colIf(width * 0.32, -innerD / 2 + 1.35, 8.2, 2.3, 2.5);
+      colIf(width * 0.24 + 2.5, -innerD / 2 + 1.35, 7.5, 2.3, 2.5);
       addMirror(l, width * 0.1, 1.6, -innerD / 2 + 1.1, 1.25, 2.3, { ry: 0.35 });
-      addCounter(l, width * 0.34, depth * 0.38, Math.PI, 4.2, { color: brand, accent: 0xf2d8e8, register: true });
-      colIf(width * 0.34, depth * 0.38, 4.2, 0.95, 1.1);
+      const counterW = 4.2 * shopS;
+      addCounter(l, width * 0.34, depth * 0.38, Math.PI, counterW, { color: brand, accent: 0xf2d8e8, register: true });
+      colIf(width * 0.34, depth * 0.38, counterW, 0.95, 1.1);
       addPlant(l, -width * 0.42, depth * 0.4, 1.15, { rng: r, flowers: true });
     } else if (kind === 'barber') {
       const barberChair = (x, z, ry) => {
@@ -3219,8 +3387,9 @@ export function createShop(opts = {}) {
       }
       // sala de espera
       addSofa(l, innerW / 2 - 1.0, depth * 0.22, -Math.PI / 2, 4.4, 0x5a4030, { rng: r });
-      colIf(innerW / 2 - 1.0, depth * 0.22, 1.2, 4.4, 1.05);
+      colIf(innerW / 2 - 1.0, depth * 0.22, 1.1, 4.4, 1.05);
       addTable(l, innerW / 2 - 2.5, depth * 0.22, 0, 1.1, 2.2, { height: 0.46, wood: 0x6b4a30, shelf: true });
+      colIf(innerW / 2 - 2.5, depth * 0.22, 1.1, 2.2, 0.55);
       for (let i = 0; i < 4; i++) {
         l.box(pick(r, [0xd2695a, 0x5a8ab0, 0xf7c948, 0x3f5a4a]), 0.42, 0.035, 0.56,
           innerW / 2 - 2.5 + rand(r, -0.2, 0.2), 0.56 + i * 0.012, depth * 0.22 - 0.7 + i * 0.45,
@@ -3228,7 +3397,7 @@ export function createShop(opts = {}) {
       }
       addShelfUnit(l, innerW / 2 - 0.48, -depth * 0.24, -Math.PI / 2, depth * 0.4, 2.3, r,
         { accent: brand, label: 'PRODUCTOS', textureOnly: !detail });
-      colIf(innerW / 2 - 0.48, -depth * 0.24, 0.75, depth * 0.4, 2.3);
+      colIf(innerW / 2 - 0.48, -depth * 0.24, 0.68, depth * 0.4, 2.3);
       addCounter(l, width * 0.3, depth * 0.38, Math.PI, 4.0, { color: brand, accent: 0xf2e3c6, register: true });
       colIf(width * 0.3, depth * 0.38, 4.0, 0.95, 1.1);
       // lavacabezas trasero
@@ -3246,11 +3415,24 @@ export function createShop(opts = {}) {
     // plantas de escaparate para todos
     addPlant(l, -width * 0.42, depth / 2 - 1.3, 1.05, { rng: r, flowers: kind !== 'gym' });
     addPlant(l, width * 0.42, depth / 2 - 1.3, 1.05, { rng: r, flowers: kind !== 'gym' });
+  } else {
+    // cerrado: núcleo oscuro tras el cristal y persiana metálica bajada en
+    // escaparate y puerta (nada de interior visible engañoso)
+    l.box(0x2e2a26, width - 1.1, height - 0.6, depth - 1.1, 0, (height - 0.6) / 2, 0);
+    for (const [sx, sw] of [[-width * 0.275, width * 0.37], [width * 0.275, width * 0.37], [0, 2.5]]) {
+      l.box(0x9aa1a9, sw, 3.15, 0.09, sx, 1.98, depth / 2 - 0.3, { shadow: 'both' });
+      for (let i = 0; i < 11; i++) {
+        l.box(0x7d858f, sw, 0.055, 0.05, sx, 0.55 + i * 0.29, depth / 2 - 0.24, {});
+      }
+      l.box(0x596068, sw, 0.3, 0.22, sx, 3.68, depth / 2 - 0.3, {}); // cajón de persiana
+    }
   }
 
   b.finish(group);
   return {
     group, colliders, width, depth, height,
     doorPosition: { x: doorX, z: depth / 2 },
+    doors, enterable,
+    breakWindowAt: makeBreakWindowAt(windows),
   };
 }

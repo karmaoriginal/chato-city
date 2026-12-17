@@ -1,11 +1,18 @@
-// Chato City — vehículos procedurales detallados (sin assets externos).
+// Chato City V2 — vehículos procedurales detallados (sin assets externos).
+// V2: ruedas con radios asimétricos y marca de color (spin visible),
+// updateVisual(dt,state) con balanceo/suspensión (la carrocería se mueve y
+// las ruedas quedan en el suelo), setDamage/setDestroyed con abolladuras,
+// cristal roto, humo/fuego con sprites propios, puerta del conductor con
+// pivote real, volante que gira con la dirección y cono de luz falso en los
+// faros (sin SpotLight por carro). API V1 intacta.
 // Convenciones (SPEC.md): frente hacia +Z, origen en el suelo y centro del
 // vehículo, ruedas con eje de giro X local (rotation.x = spin) y pivotes de
 // dirección delanteros (rotation.y = ángulo). Materiales y geometrías se
 // comparten entre instancias (salvo pintura y luces conmutables) para que
 // rinda en un teléfono Android: los rines/radios van en textura canvas sobre
-// las tapas del neumático en vez de ser meshes separados.
-import * as THREE from 'three';
+// las tapas del neumático (con un radio y una marca de color asimétricos
+// para que el giro se vea) más una marca física pequeña por rueda.
+import * as THREE from '../../lib/three.module.js';
 
 export const VEHICLE_TYPES = [
   'sedan', 'sports', 'suv', 'pickup', 'taxi', 'police', 'van', 'bus', 'motorcycle',
@@ -13,6 +20,30 @@ export const VEHICLE_TYPES = [
 
 // Contador determinista: variación de placas/tapicería sin Math.random.
 let instanceCounter = 0;
+
+// Registro temporal mientras createVehicle construye un vehículo: los
+// constructores apuntan aquí las piezas que V2 necesita mover (volante,
+// puertas, piezas abollables, anclas de faros) y los materiales de cristal
+// propios de la instancia. Se limpia al terminar; nunca se comparte.
+let BUILD = null;
+function glassMat(tinted) {
+  if (BUILD) return tinted ? BUILD.glassDark : BUILD.glass;
+  return tinted ? MAT.glassDark : MAT.glass;
+}
+// Marca una pieza como abollable: queda fuera del merge estático y
+// setDamage la escala/desplaza desde su transform base.
+function regDamage(mesh, kind) {
+  if (BUILD && mesh) {
+    BUILD.damageParts.push({
+      mesh, kind,
+      basePos: mesh.position.clone(),
+      baseRot: { x: mesh.rotation.x, y: mesh.rotation.y, z: mesh.rotation.z },
+      baseScale: mesh.scale.clone(),
+    });
+    BUILD.exclude.add(mesh);
+  }
+  return mesh;
+}
 
 // ---------------------------------------------------------------- texturas
 function canvasTexture(w, h, draw) {
@@ -28,7 +59,7 @@ function canvasTexture(w, h, draw) {
 
 // Tapa de rueda: neumático, disco de freno, rin con 5 radios y tuercas.
 // Al girar la rueda la textura gira con ella, así el spin se ve.
-function rimTexture({ rim = '#c8ccd2', rimDark = '#7d838c', spokes = 5, hub = '#565c64' } = {}) {
+function rimTexture({ rim = '#c8ccd2', rimDark = '#7d838c', spokes = 5, hub = '#565c64', accent = '#e63b2e' } = {}) {
   return canvasTexture(256, 256, (ctx, s) => {
     const c = s / 2;
     ctx.fillStyle = '#14161a'; ctx.fillRect(0, 0, s, s);
@@ -52,18 +83,35 @@ function rimTexture({ rim = '#c8ccd2', rimDark = '#7d838c', spokes = 5, hub = '#
     // aro
     ctx.beginPath(); ctx.arc(c, c, 88, 0, 7); ctx.strokeStyle = rim; ctx.lineWidth = 13; ctx.stroke();
     ctx.beginPath(); ctx.arc(c, c, 94, 0, 7); ctx.strokeStyle = rimDark; ctx.lineWidth = 3; ctx.stroke();
-    // radios
+    // radios ASIMÉTRICOS: el primero va pintado de color y más ancho, el
+    // segundo es fino; con simetría perfecta el giro no se notaba (V1).
     for (let i = 0; i < spokes; i++) {
       const a = (i / spokes) * Math.PI * 2 - Math.PI / 2;
       ctx.save(); ctx.translate(c, c); ctx.rotate(a);
-      const grad = ctx.createLinearGradient(0, 0, 86, 0);
-      grad.addColorStop(0, rimDark); grad.addColorStop(0.55, rim); grad.addColorStop(1, rimDark);
-      ctx.fillStyle = grad;
+      const half = i === 0 ? 17 : i === 1 ? 7 : 12;
+      if (i === 0) {
+        ctx.fillStyle = accent;
+      } else {
+        const grad = ctx.createLinearGradient(0, 0, 86, 0);
+        grad.addColorStop(0, rimDark); grad.addColorStop(0.55, rim); grad.addColorStop(1, rimDark);
+        ctx.fillStyle = grad;
+      }
       ctx.beginPath();
-      ctx.moveTo(10, -13); ctx.lineTo(84, -8); ctx.lineTo(88, 0); ctx.lineTo(84, 8); ctx.lineTo(10, 13);
+      ctx.moveTo(10, -half); ctx.lineTo(84, -half * 0.62); ctx.lineTo(88, 0);
+      ctx.lineTo(84, half * 0.62); ctx.lineTo(10, half);
       ctx.closePath(); ctx.fill();
       ctx.restore();
     }
+    // marca de color en el flanco del neumático + válvula: referencias
+    // únicas por vuelta para ver el spin de un vistazo
+    ctx.save(); ctx.translate(c, c); ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = '#ffd23c'; ctx.fillRect(104, -7, 20, 14);
+    ctx.fillStyle = '#f5f5f5'; ctx.fillRect(104, 9, 20, 4);
+    ctx.restore();
+    ctx.save(); ctx.translate(c, c); ctx.rotate(Math.PI * 0.78);
+    ctx.fillStyle = '#0c0e11'; ctx.fillRect(80, -3, 14, 6);
+    ctx.fillStyle = accent; ctx.fillRect(90, -3.5, 5, 7);
+    ctx.restore();
     // buje y tuercas
     ctx.beginPath(); ctx.arc(c, c, 24, 0, 7); ctx.fillStyle = hub; ctx.fill();
     ctx.beginPath(); ctx.arc(c, c, 24, 0, 7); ctx.strokeStyle = rim; ctx.lineWidth = 3; ctx.stroke();
@@ -244,6 +292,7 @@ const MAT = {
   white: std({ color: 0xf2f3f5, roughness: 0.5 }),
   amber: std({ color: 0xd97c16, emissive: 0x7a3c00, emissiveIntensity: 0.35, roughness: 0.4 }),
   redPlastic: std({ color: 0xb02a2a, roughness: 0.5 }),
+  wheelMark: std({ color: 0xe63b2e, emissive: 0x8f1408, emissiveIntensity: 0.55, roughness: 0.45 }),
   wood: std({ color: 0x9a6b42, roughness: 0.85 }),
   crate: std({ color: 0xb07f45, roughness: 0.9 }),
 };
@@ -379,8 +428,10 @@ function tube(parent, ax, ay, az, bx, by, bz, r, mat, seg = 10) {
   return m;
 }
 
-// Rueda: un solo mesh (banda + dos tapas con rin texturizado).
-function makeWheel(radius, width, capMat) {
+// Rueda: banda + dos tapas con rin texturizado asimétrico + una marca
+// física de color en la cara exterior (side: -1/+1; 0 = ambas, moto).
+// Al girar rotation.x la marca orbita: el spin se ve sin ambigüedad.
+function makeWheel(radius, width, capMat, side = 0) {
   const key = `w${r3(radius)},${r3(width)}`;
   const geo = cachedGeo(key, () => {
     const g = new THREE.CylinderGeometry(radius, radius, width, 28, 1, false);
@@ -391,12 +442,19 @@ function makeWheel(radius, width, capMat) {
   const tire = new THREE.Mesh(geo, [MAT.tread, capMat, capMat]);
   tire.castShadow = true;
   wheel.add(tire);
+  const markGeo = boxGeo(0.03, radius * 0.36, Math.max(0.07, radius * 0.24));
+  for (const face of (side === 0 ? [-1, 1] : [side])) {
+    const mark = new THREE.Mesh(markGeo, MAT.wheelMark);
+    mark.position.set(face * (width / 2 + 0.004), radius * 0.64, 0);
+    wheel.add(mark);
+  }
   return wheel;
 }
 
 // Coloca las 4 ruedas + pasos de rueda; devuelve wheels y steerPivots.
 function placeWheels(group, cfg, capMat, flareMat) {
   const { width: W, wheelR: r, wheelW: ww, frontZ, rearZ } = cfg;
+  if (BUILD) BUILD.wheelR = r;
   const x = W / 2 - ww / 2 + 0.015;
   const wheels = {};
   const steerPivots = {};
@@ -420,7 +478,7 @@ function placeWheels(group, cfg, capMat, flareMat) {
       return g;
     });
     add(group, flareGeo, flareMat, side * (W / 2 + 0.01), r, wz);
-    const wheel = makeWheel(r, ww, capMat);
+    const wheel = makeWheel(r, ww, capMat, side);
     if (steers) {
       const pivot = new THREE.Group();
       pivot.position.set(wx, r, wz);
@@ -472,15 +530,21 @@ function makeBench(parent, width, z, mat, o = {}) {
 function makeSteering(parent, x, y, z, scale = 1) {
   const g = new THREE.Group();
   g.position.set(x, y, z);
-  g.rotation.x = -0.38;
+  g.rotation.x = -0.38; // inclinación de la columna
   g.scale.setScalar(scale);
   parent.add(g);
+  // spinner interior: gira en Z local con el ángulo de dirección (V2)
+  const spinner = new THREE.Group();
+  g.add(spinner);
   const rimGeo = cachedGeo('steerRim', () => new THREE.TorusGeometry(0.2, 0.026, 10, 28));
-  add(g, rimGeo, MAT.interior);
-  box(g, 0.38, 0.045, 0.04, MAT.interior, 0, 0, 0); // radio horizontal
-  box(g, 0.045, 0.2, 0.04, MAT.interior, 0, -0.1, 0); // radio inferior
-  cyl(g, 0.065, 0.065, 0.07, MAT.trim, 0, 0, 0.01, { rx: Math.PI / 2, seg: 14 }); // airbag
+  add(spinner, rimGeo, MAT.interior);
+  box(spinner, 0.38, 0.045, 0.04, MAT.interior, 0, 0, 0); // radio horizontal
+  box(spinner, 0.045, 0.2, 0.04, MAT.interior, 0, -0.1, 0); // radio inferior
+  box(spinner, 0.05, 0.05, 0.05, MAT.wheelMark, 0, 0.2, 0); // marca superior (centrado)
+  cyl(spinner, 0.065, 0.065, 0.07, MAT.interior, 0, 0, 0.01, { rx: Math.PI / 2, seg: 14 }); // airbag
+  mergeSubtree(spinner);
   tube(parent, x, y - 0.04, z + 0.02, x, y - 0.1, z + 0.34, 0.032, MAT.interior); // columna
+  if (BUILD) { BUILD.steering = spinner; BUILD.exclude.add(g); }
   return g;
 }
 
@@ -518,7 +582,7 @@ function buildCabin(group, cfg, paint, seatMat, o = {}) {
 
   // cristales laterales + pilares A/B/C + techo
   for (const side of [-1, 1]) {
-    add(group, sideShapeGeo(glassPts), o.tinted ? MAT.glassDark : MAT.glass,
+    add(group, sideShapeGeo(glassPts), o.tinted ? glassMat(true) : glassMat(false),
       side * hw, 0, 0, { renderOrder: 3 });
     tube(group, side * hw, beltY, wsBaseZ - 0.03, side * hw, roofY - 0.04, wsTopZ, 0.045, paint);
     tube(group, side * hw, beltY, rearBaseZ + 0.03, side * hw, roofY - 0.04, rearTopZ,
@@ -537,11 +601,11 @@ function buildCabin(group, cfg, paint, seatMat, o = {}) {
     return { len: Math.hypot(dy, dz), rx: Math.atan2(dz, dy), mz: (z0 + z1) / 2 };
   };
   const ws = slope(wsBaseZ, wsTopZ);
-  add(group, planeGeo(cabinW - 0.1, ws.len), MAT.glass,
+  add(group, planeGeo(cabinW - 0.1, ws.len), glassMat(false),
     0, (beltY + roofY - 0.05) / 2, ws.mz, { rx: ws.rx, renderOrder: 3 });
   if (o.rearGlass !== false) {
     const rg = slope(rearBaseZ, rearTopZ);
-    add(group, planeGeo(cabinW - 0.12, rg.len), o.tinted ? MAT.glassDark : MAT.glass,
+    add(group, planeGeo(cabinW - 0.12, rg.len), o.tinted ? glassMat(true) : glassMat(false),
       0, (beltY + roofY - 0.05) / 2, rg.mz, { rx: rg.rx, renderOrder: 3 });
   }
   // techo (perfil extruido) + tapizado interior + techo solar opcional
@@ -553,7 +617,7 @@ function buildCabin(group, cfg, paint, seatMat, o = {}) {
   box(group, cabinW - 0.14, 0.03, Math.abs(wsTopZ - rearTopZ) - 0.05, MAT.headliner,
     0, roofY - 0.1, (wsTopZ + rearTopZ) / 2);
   if (o.sunroof) {
-    box(group, cabinW * 0.52, 0.025, 0.72, MAT.glassDark, 0, roofY + 0.005,
+    box(group, cabinW * 0.52, 0.025, 0.72, glassMat(true), 0, roofY + 0.005,
       (wsTopZ + rearTopZ) / 2 + 0.14, { renderOrder: 3 });
   }
   // retrovisor interior + parasoles
@@ -582,33 +646,46 @@ function buildFascia(group, cfg, paint, lights, o = {}) {
   const { length: L, width: W, beltY } = cfg;
   const fz = L / 2, rz = -L / 2;
   const lightY = o.lightY !== undefined ? o.lightY : beltY - 0.24;
+  if (BUILD) {
+    BUILD.headlightAnchors = [
+      { x: -W * 0.345, y: lightY + 0.02, z: fz + 0.04 },
+      { x: W * 0.345, y: lightY + 0.02, z: fz + 0.04 },
+    ];
+  }
   // --- frente: parrilla, faros con doble óptica, parachoques, antinieblas
-  box(group, W * (o.grilleW || 0.5), o.grilleH || 0.2, 0.07, o.meshGrille ? MAT.meshGrille : MAT.grille,
-    0, lightY - 0.02, fz - 0.015);
+  // Todo el frontal va en un clip que setDamage hunde como una pieza
+  // (fusionado por material dentro del clip para no disparar draw calls).
+  const front = new THREE.Group();
+  group.add(front);
+  box(front, W * (o.grilleW || 0.5), o.grilleH || 0.2, 0.07,
+    o.meshGrille ? MAT.meshGrille : MAT.grille, 0, lightY - 0.02, fz - 0.015);
   for (const side of [-1, 1]) {
     const hx = side * W * 0.345;
-    box(group, W * 0.27, 0.19, 0.09, MAT.trim, hx, lightY + 0.02, fz - 0.03, { ry: -side * 0.1 });
-    box(group, W * 0.25, 0.15, 0.04, lights.head, hx, lightY + 0.02, fz + 0.015, { ry: -side * 0.1 });
+    box(front, W * 0.27, 0.19, 0.09, MAT.trim, hx, lightY + 0.02, fz - 0.03, { ry: -side * 0.1 });
+    box(front, W * 0.25, 0.15, 0.04, lights.head, hx, lightY + 0.02, fz + 0.015, { ry: -side * 0.1 });
     for (const off of [-0.09, 0.09]) { // ópticas circulares dentro del faro
-      cyl(group, 0.052, 0.052, 0.03, MAT.chrome, hx + off, lightY + 0.02, fz + 0.03,
+      cyl(front, 0.052, 0.052, 0.03, MAT.chrome, hx + off, lightY + 0.02, fz + 0.03,
         { rx: Math.PI / 2, seg: 14 });
-      cyl(group, 0.038, 0.038, 0.035, lights.head, hx + off, lightY + 0.02, fz + 0.035,
+      cyl(front, 0.038, 0.038, 0.035, lights.head, hx + off, lightY + 0.02, fz + 0.035,
         { rx: Math.PI / 2, seg: 14 });
     }
-    box(group, W * 0.24, 0.035, 0.03, lights.head, hx, lightY + 0.115, fz + 0.02,
+    box(front, W * 0.24, 0.035, 0.03, lights.head, hx, lightY + 0.115, fz + 0.02,
       { ry: -side * 0.1 }); // tira LED diurna
-    box(group, 0.16, 0.05, 0.03, MAT.amber, side * (W / 2 - 0.09), lightY + 0.02, fz - 0.06,
+    box(front, 0.16, 0.05, 0.03, MAT.amber, side * (W / 2 - 0.09), lightY + 0.02, fz - 0.06,
       { ry: -side * 0.5 }); // intermitente envolvente
-    cyl(group, 0.055, 0.055, 0.04, lights.head, side * W * 0.36, 0.42, fz + 0.045,
+    cyl(front, 0.055, 0.055, 0.04, lights.head, side * W * 0.36, 0.42, fz + 0.045,
       { rx: Math.PI / 2, seg: 14 }); // antiniebla
-    cyl(group, 0.07, 0.07, 0.03, MAT.trim, side * W * 0.36, 0.42, fz + 0.03,
+    cyl(front, 0.07, 0.07, 0.03, MAT.trim, side * W * 0.36, 0.42, fz + 0.03,
       { rx: Math.PI / 2, seg: 14 });
   }
-  box(group, W * 0.97, 0.3, 0.2, paint, 0, 0.4, fz - 0.05, { shadow: true }); // parachoques
-  box(group, W * 0.62, 0.16, 0.06, MAT.black, 0, 0.34, fz + 0.045); // toma de aire
-  box(group, W * 0.62, 0.03, 0.065, MAT.chrome, 0, 0.43, fz + 0.045);
-  if (o.splitter) box(group, W * 0.98, 0.05, 0.34, MAT.black, 0, 0.16, fz - 0.02);
-  add(group, planeGeo(0.46, 0.13), lights.plate, 0, 0.52, fz + 0.055);
+  box(front, W * 0.97, 0.3, 0.2, paint, 0, 0.4, fz - 0.05,
+    { shadow: true }); // parachoques delantero
+  box(front, W * 0.62, 0.16, 0.06, MAT.black, 0, 0.34, fz + 0.045); // toma de aire
+  box(front, W * 0.62, 0.03, 0.065, MAT.chrome, 0, 0.43, fz + 0.045);
+  if (o.splitter) box(front, W * 0.98, 0.05, 0.34, MAT.black, 0, 0.16, fz - 0.02);
+  add(front, planeGeo(0.46, 0.13), lights.plate, 0, 0.52, fz + 0.055);
+  mergeSubtree(front);
+  regDamage(front, 'frontClip');
 
   // --- trasera: pilotos, luz de marcha atrás, placa, escape
   const tailY = o.tailY !== undefined ? o.tailY : beltY - 0.16;
@@ -620,7 +697,8 @@ function buildFascia(group, cfg, paint, lights, o = {}) {
       { ry: side * 0.5 });
     box(group, 0.2, 0.045, 0.03, lights.brake, side * W * 0.36, 0.38, rz - 0.06); // reflectante
   }
-  box(group, W * 0.97, 0.32, 0.2, paint, 0, 0.42, rz + 0.05, { shadow: true });
+  regDamage(box(group, W * 0.97, 0.32, 0.2, paint, 0, 0.42, rz + 0.05,
+    { shadow: true }), 'rear'); // parachoques trasero
   box(group, W * 0.7, 0.035, 0.04, MAT.chrome, 0, tailY + 0.13, rz - 0.01); // moldura maletero
   add(group, planeGeo(0.46, 0.13), lights.plate, 0, tailY - 0.22, rz - 0.065, { ry: Math.PI });
   const exhausts = o.dualExhaust ? [-0.58, 0.58] : [0.56];
@@ -657,9 +735,8 @@ function buildSides(group, cfg, paint, o = {}) {
     }
     box(group, 0.014, 0.02, doorFrontZ - doorRearZ, seamMat, x, 0.32,
       (doorFrontZ + doorRearZ) / 2);
-    const handleZs = doors === 2
-      ? [doorRearZ + 0.18]
-      : [(doorFrontZ + doorRearZ) / 2 + 0.16, doorRearZ + 0.16];
+    // la manija delantera va en la hoja móvil (abajo); aquí solo la trasera
+    const handleZs = doors === 2 ? [] : [doorRearZ + 0.16];
     for (const hz of handleZs) {
       box(group, 0.035, 0.04, 0.2, MAT.chrome, side * (W / 2 + 0.015), beltY - 0.14, hz);
     }
@@ -679,6 +756,36 @@ function buildSides(group, cfg, paint, o = {}) {
     box(group, 0.09, 0.16, 0.26, o.mirrorMat || paint, side * (W / 2 + 0.17), my, mz);
     box(group, 0.07, 0.13, 0.02, MAT.mirror, side * (W / 2 + 0.17), my, mz - 0.14);
     box(group, 0.095, 0.035, 0.2, MAT.amber, side * (W / 2 + 0.17), my - 0.045, mz + 0.02);
+
+    // Hoja de puerta delantera con pivote REAL en la bisagra (borde
+    // frontal): setDriverDoor(t) la abre girando sobre ese eje. Detrás
+    // queda un hueco oscuro con el borde del asiento, visible al abrir.
+    const doorLen = doors === 2 ? 1.28 : 1.06;
+    const doorH = beltY - 0.34;
+    const doorMidY = 0.34 + doorH / 2;
+    box(group, 0.02, doorH - 0.04, doorLen - 0.04, MAT.underbody,
+      side * (W / 2 + 0.002), doorMidY, doorFrontZ - 0.02 - doorLen / 2);
+    box(group, 0.025, doorH * 0.55, doorLen * 0.42, MAT.interior,
+      side * (W / 2 + 0.004), 0.34 + doorH * 0.42, doorFrontZ - 0.02 - doorLen * 0.62);
+    const doorPivot = new THREE.Group();
+    doorPivot.position.set(side * (W / 2 + 0.008), 0, doorFrontZ - 0.02);
+    group.add(doorPivot);
+    box(doorPivot, 0.045, doorH, doorLen, paint, 0, doorMidY, -doorLen / 2,
+      { shadow: true });
+    box(doorPivot, 0.02, doorH - 0.12, doorLen - 0.1, MAT.interior,
+      -side * 0.032, doorMidY, -doorLen / 2); // tapizado interior
+    box(doorPivot, 0.02, 0.07, doorLen - 0.06, o.trimMat || MAT.chrome,
+      side * 0.02, beltY - 0.42, -doorLen / 2); // moldura alineada con la lateral
+    box(doorPivot, 0.035, 0.04, 0.2, MAT.chrome,
+      side * 0.03, beltY - 0.14, -doorLen + 0.18); // manija
+    box(doorPivot, 0.05, 0.14, doorLen, MAT.interior,
+      0, 0.3, -doorLen / 2); // faldón inferior
+    mergeSubtree(doorPivot);
+    if (BUILD) {
+      BUILD.exclude.add(doorPivot);
+      BUILD.doorLen = doorLen;
+      if (side < 0) BUILD.driverDoor = doorPivot; else BUILD.passengerDoor = doorPivot;
+    }
   }
 }
 
@@ -698,8 +805,8 @@ function buildCar(cfg, paint, lights, seatMat, o = {}) {
     { rx: Math.PI / 2, seg: 10 }); // tubo de escape bajo el suelo
   box(group, 0.42, 0.2, 0.7, MAT.aluminum, 0.35, 0.24, -L / 2 + 0.62); // silenciador
   // carrocería inferior: perfil extruido con bevel (capó, cintura, maletero)
-  add(group, profileGeo(cfg.profile, W, o.bevel || 0.05), paint, 0, 0, 0,
-    { shadow: true, receive: true });
+  regDamage(add(group, profileGeo(cfg.profile, W, o.bevel || 0.05), paint, 0, 0, 0,
+    { shadow: true, receive: true }), 'body');
   // rejilla del capó / vierteaguas y junta del maletero
   box(group, cfg.cabinW - 0.1, 0.035, 0.22, MAT.trim, 0, beltY + 0.015, cfg.wsBaseZ + 0.1);
   if (o.trunkSeam !== false) {
@@ -872,8 +979,15 @@ function buildTaxi(paint, lights, seatMat) {
       for (const side of [-1, 1]) {
         add(g, planeGeo(3.7, 0.17), MAT.checker, side * (W / 2 + 0.012), 0.66, -0.05,
           { ry: side > 0 ? Math.PI / 2 : -Math.PI / 2 });
-        add(g, planeGeo(1.15, 0.3), MAT.taxiDoor, side * (W / 2 + 0.013), 0.88, 0.05,
-          { ry: side > 0 ? Math.PI / 2 : -Math.PI / 2 });
+        const leaf = BUILD && (side < 0 ? BUILD.driverDoor : BUILD.passengerDoor);
+        if (leaf) { // tramo de cuadros + letrero sobre la hoja móvil
+          add(leaf, planeGeo(BUILD.doorLen - 0.04, 0.17), MAT.checker,
+            side * 0.026, 0.66, -BUILD.doorLen / 2,
+            { ry: side > 0 ? Math.PI / 2 : -Math.PI / 2 });
+          add(leaf, planeGeo(0.92, 0.26), MAT.taxiDoor,
+            side * 0.027, 0.88, -BUILD.doorLen / 2,
+            { ry: side > 0 ? Math.PI / 2 : -Math.PI / 2 });
+        }
       }
       // letrero TAXI luminoso en el techo
       box(g, 0.5, 0.06, 0.3, MAT.trim, 0, roofY + 0.03, -0.2);
@@ -897,9 +1011,15 @@ function buildPolice(paint, lights, seatMat) {
       box(g, W - 0.3, 0.035, 1.25, blackPaint, 0, 0.985, 1.62, { rx: 0.09 });
       box(g, W - 0.3, 0.035, 0.85, blackPaint, 0, 1.015, -1.82, { rx: -0.02 });
       for (const side of [-1, 1]) {
-        box(g, 0.03, beltY - 0.3, 2.05, blackPaint, side * (W / 2 + 0.004), 0.66, -0.18);
-        add(g, planeGeo(1.9, 0.95), MAT.policeDoor, side * (W / 2 + 0.025), 0.68, -0.18,
-          { ry: side > 0 ? Math.PI / 2 : -Math.PI / 2, renderOrder: 2 });
+        box(g, 0.02, beltY - 0.3, 2.05, blackPaint, side * (W / 2 - 0.002), 0.66, -0.18);
+        const leaf = BUILD && (side < 0 ? BUILD.driverDoor : BUILD.passengerDoor);
+        if (leaf) { // tramo negro + escudo/POLICÍA sobre la hoja móvil
+          box(leaf, 0.02, beltY - 0.34, BUILD.doorLen - 0.04, blackPaint,
+            side * 0.026, 0.66, -BUILD.doorLen / 2);
+          add(leaf, planeGeo(0.98, 0.49), MAT.policeDoor,
+            side * 0.04, 0.68, -BUILD.doorLen / 2,
+            { ry: side > 0 ? Math.PI / 2 : -Math.PI / 2, renderOrder: 2 });
+        }
         // foco orientable en el pilar A
         cyl(g, 0.055, 0.065, 0.11, MAT.black, side * (W / 2 + 0.1), beltY + 0.22, 0.86,
           { rx: Math.PI / 2, seg: 12 });
@@ -959,7 +1079,7 @@ function buildVan(paint, lights, seatMat) {
       for (const side of [-1, 1]) {
         box(g, 0.05, roofY - beltY - 0.04, 2.5, paint, side * (W / 2 - 0.04),
           (beltY + roofY) / 2, -1.12, { shadow: true });
-        box(g, 0.03, 0.52, 0.95, MAT.glassDark, side * (W / 2 - 0.005), 1.62, -0.62,
+        box(g, 0.03, 0.52, 0.95, glassMat(true), side * (W / 2 - 0.005), 1.62, -0.62,
           { renderOrder: 3 });
         box(g, 0.035, 0.58, 1.01, MAT.trim, side * (W / 2 - 0.02), 1.62, -0.62);
         // riel de la puerta corredera + junta y manija
@@ -975,7 +1095,7 @@ function buildVan(paint, lights, seatMat) {
       box(g, 0.025, 1.9, 0.03, MAT.underbody, 0, 1.15, -2.45);
       for (const side of [-1, 1]) {
         box(g, 0.72, 0.62, 0.04, MAT.trim, side * 0.46, 1.66, -2.44);
-        box(g, 0.64, 0.54, 0.045, MAT.glassDark, side * 0.46, 1.66, -2.45, { renderOrder: 3 });
+        box(g, 0.64, 0.54, 0.045, glassMat(true), side * 0.46, 1.66, -2.45, { renderOrder: 3 });
         box(g, 0.2, 0.05, 0.05, MAT.black, side * 0.16, 1.08, -2.48);
         for (const hy of [0.62, 1.3, 1.95]) {
           box(g, 0.09, 0.12, 0.05, MAT.steelDark, side * 0.92, hy, -2.46);
@@ -999,9 +1119,9 @@ function buildBus(paint, lights, seatMat) {
   const W = cfg.width, fz = cfg.length / 2, rz = -cfg.length / 2;
   box(group, W - 0.3, 0.42, cfg.length - 0.6, MAT.underbody, 0, 0.42, 0);
   // carrocería baja extruida + franja lateral
-  add(group, profileGeo(
+  regDamage(add(group, profileGeo(
     [[5.16, 0.34], [5.32, 0.72], [5.3, 1.18], [-5.3, 1.18], [-5.32, 0.72], [-5.16, 0.34]],
-    W, 0.06), paint, 0, 0, 0, { shadow: true, receive: true });
+    W, 0.06), paint, 0, 0, 0, { shadow: true, receive: true }), 'body');
   // interior: suelo elevado, techo con luz, pasamanos y filas de asientos
   box(group, W - 0.24, 0.09, cfg.length - 0.5, MAT.carpet, 0, 0.98, 0);
   box(group, W - 0.3, 0.06, cfg.length - 0.7, MAT.headliner, 0, 2.9, 0);
@@ -1026,7 +1146,7 @@ function buildBus(paint, lights, seatMat) {
   makeSteering(group, -0.66, 1.82, 4.55, 1.3);
   box(group, 0.34, 0.85, 0.34, MAT.steelDark, 0.28, 1.45, 4.55); // caja de cobro
   box(group, 0.3, 0.12, 0.3, MAT.chrome, 0.28, 1.93, 4.55);
-  box(group, 0.72, 0.5, 0.1, MAT.glass, -0.66, 2.05, 3.62, { renderOrder: 3 }); // mampara
+  box(group, 0.72, 0.5, 0.1, glassMat(false), -0.66, 2.05, 3.62, { renderOrder: 3 }); // mampara
 
   // laterales superiores: panel bajo, banda de ventanas con pilares, techo
   for (const side of [-1, 1]) {
@@ -1036,7 +1156,7 @@ function buildBus(paint, lights, seatMat) {
     const panelZ = isDoorSide ? -0.85 : 0;
     box(group, 0.07, 0.42, panelLen, paint, x, 1.39, panelZ, { shadow: true });
     box(group, 0.075, 0.16, panelLen, MAT.trim, x, 1.24, panelZ); // franja
-    box(group, 0.04, 0.98, panelLen - 0.15, MAT.glass, x, 2.1, panelZ, { renderOrder: 3 });
+    box(group, 0.04, 0.98, panelLen - 0.15, glassMat(false), x, 2.1, panelZ, { renderOrder: 3 });
     const nPillars = isDoorSide ? 9 : 11;
     for (let i = 0; i < nPillars; i++) {
       const pz = panelZ + panelLen / 2 - 0.12 - i * ((panelLen - 0.24) / (nPillars - 1));
@@ -1050,14 +1170,28 @@ function buildBus(paint, lights, seatMat) {
         side * (W / 2 + 0.01), 0.52, mz);
     }
   }
-  // puerta doble acristalada con escalones (lado -X, delantero)
+  // puerta doble acristalada con escalones (lado -X, delantero); la hoja
+  // delantera lleva pivote real en su borde frontal (setDriverDoor)
   const doorX = -(W / 2 - 0.02);
-  box(group, 0.08, 1.98, 1.34, MAT.trim, doorX, 1.72, 4.42);
+  box(group, 0.08, 0.14, 1.34, MAT.trim, doorX, 2.66, 4.42); // dintel
+  box(group, 0.08, 1.98, 0.09, MAT.trim, doorX, 1.72, 4.42 - 0.66); // marco trasero
+  box(group, 0.08, 1.98, 0.09, MAT.trim, doorX, 1.72, 4.42 + 0.66); // marco frontal
   for (const off of [-0.32, 0.32]) {
-    box(group, 0.05, 1.86, 0.58, MAT.glass, doorX - 0.03, 1.74, 4.42 + off, { renderOrder: 3 });
-    box(group, 0.055, 0.5, 0.58, paint, doorX - 0.03, 1.02, 4.42 + off);
-    tube(group, doorX - 0.09, 1.15, 4.42 + off * 0.35, doorX - 0.09, 2.15, 4.42 + off * 0.35,
+    const isLeaf = off > 0;
+    const leafPivot = isLeaf ? new THREE.Group() : null;
+    let host = group, hz = 4.42 + off;
+    if (isLeaf) {
+      leafPivot.position.set(doorX - 0.03, 0, 4.42 + 0.61);
+      group.add(leafPivot);
+      host = leafPivot; hz = -0.29;
+      if (BUILD) { BUILD.driverDoor = leafPivot; BUILD.exclude.add(leafPivot); BUILD.doorLen = 0.58; }
+    }
+    const hx = isLeaf ? 0 : doorX - 0.03;
+    box(host, 0.05, 1.86, 0.58, glassMat(false), hx, 1.74, hz, { renderOrder: 3 });
+    box(host, 0.055, 0.5, 0.58, paint, hx, 1.02, hz);
+    tube(host, hx - 0.06, 1.15, hz - off * 0.65, hx - 0.06, 2.15, hz - off * 0.65,
       0.02, MAT.chrome);
+    if (isLeaf) mergeSubtree(leafPivot);
   }
   box(group, 0.34, 0.09, 1.2, MAT.steelDark, doorX - 0.08, 0.68, 4.42); // escalón
   box(group, 0.3, 0.09, 1.2, MAT.trim, doorX - 0.04, 0.42, 4.42);
@@ -1071,14 +1205,14 @@ function buildBus(paint, lights, seatMat) {
   }
   // frente: parabrisas partido, letrero de destino, faros redondos
   for (const side of [-1, 1]) {
-    box(group, 1.14, 1.06, 0.05, MAT.glass, side * 0.6, 2.12, fz - 0.04,
+    box(group, 1.14, 1.06, 0.05, glassMat(false), side * 0.6, 2.12, fz - 0.04,
       { rx: -0.05, renderOrder: 3 });
     box(group, 0.07, 0.72, 0.03, MAT.black, side * 0.42, 1.95, fz + 0.01, { rz: side * 0.35 });
     for (const off of [0.72, 1.02]) {
-      cyl(group, 0.105, 0.105, 0.06, MAT.trim, side * off, 0.92, fz - 0.02,
-        { rx: Math.PI / 2, seg: 18 });
-      cyl(group, 0.088, 0.088, 0.07, lights.head, side * off, 0.92, fz - 0.01,
-        { rx: Math.PI / 2, seg: 18 });
+      regDamage(cyl(group, 0.105, 0.105, 0.06, MAT.trim, side * off, 0.92, fz - 0.02,
+        { rx: Math.PI / 2, seg: 18 }), 'front');
+      regDamage(cyl(group, 0.088, 0.088, 0.07, lights.head, side * off, 0.92, fz - 0.01,
+        { rx: Math.PI / 2, seg: 18 }), 'front');
     }
     box(group, 0.24, 0.09, 0.05, MAT.amber, side * 1.08, 0.66, fz - 0.02);
     // espejos grandes con brazo
@@ -1090,12 +1224,13 @@ function buildBus(paint, lights, seatMat) {
   box(group, 0.1, 1.1, 0.08, paint, 0, 2.12, fz - 0.04); // pilar central
   box(group, 1.9, 0.4, 0.1, MAT.black, 0, 2.82, fz - 0.06);
   add(group, planeGeo(1.8, 0.32), MAT.busSign, 0, 2.82, fz + 0.0);
-  box(group, 0.95, 0.34, 0.07, MAT.meshGrille, 0, 0.82, fz - 0.01);
-  box(group, W * 0.98, 0.34, 0.22, MAT.trim, 0, 0.42, fz - 0.04, { shadow: true });
-  add(group, planeGeo(0.5, 0.14), lights.plate, -0.62, 0.44, fz + 0.08);
+  regDamage(box(group, 0.95, 0.34, 0.07, MAT.meshGrille, 0, 0.82, fz - 0.01), 'front');
+  regDamage(box(group, W * 0.98, 0.34, 0.22, MAT.trim, 0, 0.42, fz - 0.04,
+    { shadow: true }), 'front');
+  regDamage(add(group, planeGeo(0.5, 0.14), lights.plate, -0.62, 0.44, fz + 0.08), 'front');
   // trasera: pared con ventana, rejilla de motor, pilotos verticales
   box(group, W - 0.08, 1.78, 0.09, paint, 0, 2.06, rz + 0.05, { shadow: true });
-  box(group, 1.7, 0.78, 0.05, MAT.glassDark, 0, 2.42, rz + 0.0, { renderOrder: 3 });
+  box(group, 1.7, 0.78, 0.05, glassMat(true), 0, 2.42, rz + 0.0, { renderOrder: 3 });
   box(group, 1.5, 0.55, 0.05, MAT.meshGrille, 0, 1.42, rz - 0.01);
   add(group, planeGeo(1.15, 0.26), MAT.busSign, 0, 2.98, rz - 0.04, { ry: Math.PI });
   for (const side of [-1, 1]) {
@@ -1105,11 +1240,17 @@ function buildBus(paint, lights, seatMat) {
     box(group, 0.15, 0.16, 0.05, lights.reverse, side * 1.08, 0.98, rz - 0.05);
     box(group, 0.05, 0.42, 0.08, MAT.black, side * (W / 2 - 0.18), 0.24, cfg.rearZ - 0.62);
   }
-  box(group, W * 0.98, 0.34, 0.22, MAT.trim, 0, 0.42, rz + 0.04, { shadow: true });
+  regDamage(box(group, W * 0.98, 0.34, 0.22, MAT.trim, 0, 0.42, rz + 0.04,
+    { shadow: true }), 'rear');
   add(group, planeGeo(0.5, 0.14), lights.plate, 0.55, 0.72, rz - 0.06, { ry: Math.PI });
   cyl(group, 0.055, 0.06, 0.3, MAT.steelDark, -0.85, 0.26, rz - 0.06,
     { rx: Math.PI / 2, seg: 12 });
   const { wheels, steerPivots } = placeWheels(group, cfg, MAT.rimCapSteel, MAT.trim);
+  if (BUILD) {
+    BUILD.headlightAnchors = [
+      { x: -0.87, y: 0.92, z: fz + 0.04 }, { x: 0.87, y: 0.92, z: fz + 0.04 },
+    ];
+  }
   return { group, wheels, steerPivots, update: null };
 }
 
@@ -1118,7 +1259,7 @@ function buildMotorcycle(paint, lights) {
   const group = new THREE.Group();
   const frontR = 0.33, rearR = 0.32, frontZ = 0.78, rearZ = -0.72;
   // rueda trasera + basculante + cadena + amortiguadores
-  const rearWheel = makeWheel(rearR, 0.17, MAT.rimCapSport);
+  const rearWheel = makeWheel(rearR, 0.17, MAT.rimCapSport, 0);
   rearWheel.position.set(0, rearR, rearZ);
   group.add(rearWheel);
   for (const side of [-1, 1]) {
@@ -1149,6 +1290,7 @@ function buildMotorcycle(paint, lights) {
   const tank = add(group, sphGeo(0.34, 22), paint, 0, 0.84, 0.24,
     { sx: 0.74, sy: 0.64, sz: 1.5, shadow: true });
   tank.rotation.x = 0.1;
+  regDamage(tank, 'body');
   cyl(group, 0.055, 0.055, 0.035, MAT.chrome, 0, 1.05, 0.36, { seg: 14 }); // tapón
   box(group, 0.3, 0.05, 0.5, MAT.white, 0, 1.0, 0.22, { rx: 0.1 }); // franja del depósito
   box(group, 0.36, 0.13, 0.52, MAT.black, 0, 0.82, -0.34, { rx: -0.04, shadow: true });
@@ -1186,7 +1328,7 @@ function buildMotorcycle(paint, lights) {
   const pivot = new THREE.Group();
   pivot.position.set(0, frontR, frontZ);
   group.add(pivot);
-  const frontWheel = makeWheel(frontR, 0.13, MAT.rimCapSport);
+  const frontWheel = makeWheel(frontR, 0.13, MAT.rimCapSport, 0);
   pivot.add(frontWheel);
   for (const side of [-1, 1]) {
     tube(pivot, side * 0.09, 0, 0, side * 0.09, 0.74, -0.27, 0.032, MAT.chrome); // horquilla
@@ -1200,15 +1342,15 @@ function buildMotorcycle(paint, lights) {
   });
   add(pivot, frontFenderGeo, paint, 0, 0, 0, { sx: 1.7 });
   // carenado frontal + faro redondo + cúpula
-  add(pivot, profileGeo(
+  regDamage(add(pivot, profileGeo(
     [[0.24, 0.28], [0.3, 0.58], [0.12, 0.8], [-0.08, 0.66], [-0.04, 0.34]],
-    0.4, 0.035), paint, 0, 0, 0, { shadow: true });
+    0.4, 0.035), paint, 0, 0, 0, { shadow: true }), 'front');
   cyl(pivot, 0.11, 0.12, 0.1, MAT.black, 0, 0.56, 0.26, { rx: Math.PI / 2, seg: 18 });
   cyl(pivot, 0.095, 0.095, 0.04, lights.head, 0, 0.56, 0.31, { rx: Math.PI / 2, seg: 18 });
   for (const side of [-1, 1]) {
     box(pivot, 0.11, 0.06, 0.05, MAT.amber, side * 0.24, 0.5, 0.2);
   }
-  add(pivot, planeGeo(0.4, 0.42), MAT.glass, 0, 0.88, 0.02, { rx: -0.42, renderOrder: 3 });
+  add(pivot, planeGeo(0.4, 0.42), glassMat(false), 0, 0.88, 0.02, { rx: -0.42, renderOrder: 3 });
   // manillar con puños, manetas, cuadro de instrumentos y espejos
   tube(pivot, -0.3, 0.84, -0.34, 0.3, 0.84, -0.34, 0.024, MAT.aluminum);
   tube(pivot, 0, 0.74, -0.28, 0, 0.84, -0.34, 0.035, MAT.trim);
@@ -1222,12 +1364,46 @@ function buildMotorcycle(paint, lights) {
     box(pivot, 0.17, 0.1, 0.04, MAT.black, side * 0.43, 1.07, -0.38, { ry: side * 0.25 });
     box(pivot, 0.14, 0.075, 0.015, MAT.mirror, side * 0.43, 1.07, -0.405, { ry: side * 0.25 });
   }
+  if (BUILD) {
+    BUILD.wheelR = frontR;
+    BUILD.headlightAnchors = [{ x: 0, y: frontR + 0.56, z: frontZ + 0.34 }];
+  }
   return {
     group,
     wheels: { fl: frontWheel, fr: frontWheel, rl: rearWheel, rr: rearWheel },
     steerPivots: { fl: pivot, fr: pivot },
     update: null,
   };
+}
+
+// Fusiona las piezas estáticas de un subárbol móvil (hoja de puerta,
+// volante) en coordenadas locales del propio subárbol.
+function mergeSubtree(root) {
+  const parent = root.parent;
+  const pos = root.position.clone();
+  const rot = { x: root.rotation.x, y: root.rotation.y, z: root.rotation.z };
+  if (parent) parent.remove(root);
+  root.position.set(0, 0, 0);
+  root.rotation.set(0, 0, 0);
+  mergeStatic(root, new Set());
+  root.position.copy(pos);
+  root.rotation.set(rot.x, rot.y, rot.z);
+  if (parent) parent.add(root);
+}
+
+// Textura radial suave compartida por humo y fuego (sprites).
+let softTex = null;
+function softTexture() {
+  if (!softTex) {
+    softTex = canvasTexture(128, 128, (ctx, w, h) => {
+      const g = ctx.createRadialGradient(64, 64, 4, 64, 64, 62);
+      g.addColorStop(0, 'rgba(255,255,255,0.9)');
+      g.addColorStop(0.45, 'rgba(255,255,255,0.45)');
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+    });
+  }
+  return softTex;
 }
 
 // Fusiona las piezas estáticas por material en un solo mesh por material
@@ -1334,6 +1510,15 @@ export function createVehicle(type, colorHex) {
   };
   const seatMat = MAT.seats[instanceCounter % MAT.seats.length];
 
+  // Cristal propio por instancia: roto/oscuro con el daño sin tocar a
+  // los demás vehículos (antes era material compartido).
+  const reg = {
+    type, glass: MAT.glass.clone(), glassDark: MAT.glassDark.clone(),
+    damageParts: [], exclude: new Set(), steering: null,
+    driverDoor: null, passengerDoor: null, doorLen: 0,
+    headlightAnchors: [], wheelR: 0.35,
+  };
+  BUILD = reg;
   let built;
   switch (type) {
     case 'sports': built = buildSports(paint, lights, seatMat); break;
@@ -1346,26 +1531,389 @@ export function createVehicle(type, colorHex) {
     case 'motorcycle': built = buildMotorcycle(paint, lights); break;
     default: built = buildSedan(paint, lights, seatMat);
   }
-
-  mergeStatic(built.group, new Set([
-    ...Object.values(built.wheels), ...Object.values(built.steerPivots),
-  ]));
+  BUILD = null;
 
   const spec = SPECS[type];
-  built.group.userData.type = type;
-  built.group.userData.dimensions = spec.dimensions;
-  if (built.update) built.group.userData.update = built.update;
+  const dimensions = { ...spec.dimensions };
+  const group = built.group;
+  const uniqueWheels = [...new Set(Object.values(built.wheels))];
+  const uniquePivots = [...new Set(Object.values(built.steerPivots))];
 
-  return {
-    group: built.group,
+  mergeStatic(group, new Set([...uniqueWheels, ...uniquePivots, ...reg.exclude]));
+
+  // Carrocería dentro de bodyGroup con pivote a 0.45 m del suelo: el
+  // balanceo, el cabeceo y la suspensión mueven la carrocería mientras
+  // ruedas y pivotes de dirección quedan plantados en el suelo.
+  const BODY_PIVOT_Y = 0.45;
+  const bodyGroup = new THREE.Group();
+  bodyGroup.position.y = BODY_PIVOT_Y;
+  const rolling = new Set([...uniqueWheels, ...uniquePivots]);
+  for (const child of [...group.children]) {
+    if (rolling.has(child)) continue;
+    group.remove(child);
+    child.position.y -= BODY_PIVOT_Y;
+    bodyGroup.add(child);
+  }
+  group.add(bodyGroup);
+  // las piezas abollables directas de la carrocería bajan con el pivote
+  for (const part of reg.damageParts) {
+    if (part.mesh.parent === bodyGroup) part.basePos.y -= BODY_PIVOT_Y;
+  }
+  const doorBaseX = new Map();
+  for (const door of [reg.driverDoor, reg.passengerDoor]) {
+    if (door) doorBaseX.set(door, door.position.x);
+  }
+
+  // Cono de luz falso de los faros (transparente, aditivo, sin SpotLight)
+  // + mancha de luz en el suelo. Un solo mesh fusionado para los conos.
+  const coneMat = new THREE.MeshBasicMaterial({
+    color: 0xffedb5, transparent: true, opacity: 0.13,
+    blending: THREE.AdditiveBlending, depthWrite: false,
+    side: THREE.DoubleSide, fog: false,
+  });
+  const coneGroup = new THREE.Group();
+  const coneLen = type === 'bus' ? 8.5 : type === 'motorcycle' ? 6 : 7.5;
+  const coneRad = type === 'bus' ? 1.3 : type === 'motorcycle' ? 0.85 : 1.05;
+  const coneGeo = cachedGeo('lightCone', () => new THREE.ConeGeometry(1, 1, 20, 1, true));
+  for (const anchor of reg.headlightAnchors) {
+    const cone = new THREE.Mesh(coneGeo, coneMat);
+    cone.scale.set(coneRad, coneLen, coneRad);
+    cone.rotation.x = -Math.PI / 2 + 0.07; // ápice en el faro, leve caída
+    cone.position.set(
+      anchor.x,
+      anchor.y - BODY_PIVOT_Y - (coneLen / 2) * Math.sin(0.07),
+      anchor.z + (coneLen / 2) * Math.cos(0.07),
+    );
+    cone.renderOrder = 5;
+    coneGroup.add(cone);
+  }
+  mergeSubtree(coneGroup);
+  for (const m of coneGroup.children) m.userData.noBlacken = true;
+  coneGroup.visible = false;
+  bodyGroup.add(coneGroup);
+  const poolMat = coneMat.clone();
+  poolMat.opacity = 0.1;
+  const pool = new THREE.Mesh(
+    cachedGeo('lightPool', () => new THREE.CircleGeometry(1, 24)), poolMat);
+  pool.rotation.x = -Math.PI / 2;
+  pool.scale.set(dimensions.width * 0.85, coneLen * 0.42, 1);
+  pool.position.set(0, 0.03, dimensions.length / 2 + coneLen * 0.34);
+  pool.renderOrder = 4;
+  pool.visible = false;
+  pool.userData.noBlacken = true;
+  group.add(pool);
+
+  // ---------------------------------------------------------- estado V2
+  let damage = 0, destroyed = false, driverDoorT = 0;
+  let headOn = false, brakeOn = false, reverseOn = false;
+  let spin = 0, susp = 0, clock = 0, lastSpeed = 0;
+  let lastUserT = null, visualDriven = false, smokeTimer = 0;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  // RNG propio con semilla (partículas reproducibles, sin Math.random)
+  let seed = (instanceCounter * 2654435761) >>> 0;
+  const rng = () => {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let t = seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const paintBase = paint.color.clone();
+  const paintRoughBase = paint.roughness;
+  const CHAR = new THREE.Color(0x232323);
+  const GLASS_BROKEN = new THREE.Color(0xcfe0e6);
+  const glassBase = [reg.glass, reg.glassDark].map((mat) => ({
+    mat, color: mat.color.clone(), opacity: mat.opacity, roughness: mat.roughness,
+  }));
+
+  function applyDoors() {
+    const ajar = damage > 0.75 ? (damage - 0.75) * 1.2 : 0; // entreabierta por golpe
+    const dT = destroyed ? 1 : Math.max(driverDoorT, ajar);
+    const pT = destroyed ? 1 : ajar * 0.7;
+    if (reg.driverDoor) {
+      reg.driverDoor.rotation.y = dT * 1.15;
+      reg.driverDoor.position.x = doorBaseX.get(reg.driverDoor) + 0.035 * damage;
+    }
+    if (reg.passengerDoor) {
+      reg.passengerDoor.rotation.y = -pT * 1.15;
+      reg.passengerDoor.position.x = doorBaseX.get(reg.passengerDoor) - 0.035 * damage;
+    }
+  }
+
+  function refreshLights() {
+    lights.head.emissiveIntensity = destroyed ? 0.02
+      : headOn ? (damage > 0.85 ? 0.9 : 2.4) : 0.18;
+    lights.brake.emissiveIntensity = destroyed ? 0.02 : brakeOn ? 2.8 : 0.35;
+    lights.reverse.emissiveIntensity = destroyed ? 0.01 : reverseOn ? 2.0 : 0.05;
+    coneGroup.visible = headOn && !destroyed;
+    pool.visible = headOn && !destroyed;
+  }
+
+  // ------------------------------------------- humo y fuego (sprites)
+  const smokeOrigin = type === 'motorcycle' ? { x: 0, y: 0.78, z: 0.05 }
+    : type === 'bus' ? { x: 0, y: 1.5, z: -4.6 }
+    : { x: 0, y: dimensions.height * 0.66, z: dimensions.length * 0.33 };
+  let particleGroup = null, smokeParts = null, fireParts = null;
+
+  function resetParticle(p, isFire) {
+    p.age = 0;
+    p.life = isFire ? 0.35 + rng() * 0.35 : 1.6 + rng() * 1.5;
+    p.sprite.position.set(
+      smokeOrigin.x + (rng() - 0.5) * (isFire ? 0.3 : 0.42),
+      smokeOrigin.y + (rng() - 0.5) * 0.14,
+      smokeOrigin.z + (rng() - 0.5) * (isFire ? 0.4 : 0.62),
+    );
+    p.vx = (rng() - 0.5) * 0.3;
+    p.vy = isFire ? 1.5 + rng() * 1.1 : 0.95 + rng() * 0.75;
+    p.vz = (rng() - 0.5) * 0.3 - lastSpeed * (isFire ? 0.18 : 0.32);
+    p.size = isFire ? 0.42 + rng() * 0.38 : 0.55 + rng() * 0.55;
+    p.maxOpacity = isFire ? 0.85 : 0.4;
+    p.spin = (rng() - 0.5) * (isFire ? 3 : 1.2);
+    if (!isFire) {
+      const g = 0.16 + rng() * 0.24;
+      p.mat.color.setRGB(g, g, g * 1.05);
+    }
+  }
+
+  function makeParts(count, isFire) {
+    const parts = [];
+    for (let i = 0; i < count; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: softTexture(), transparent: true, opacity: 0, depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.visible = false;
+      sprite.renderOrder = isFire ? 7 : 6;
+      particleGroup.add(sprite);
+      const p = {
+        sprite, mat, age: 0, life: 1, vx: 0, vy: 0, vz: 0,
+        size: 0.6, maxOpacity: 0.4, spin: 0, seed: rng() * 10,
+      };
+      resetParticle(p, isFire);
+      p.age = rng() * p.life; // escalonadas: no nacen todas a la vez
+      sprite.position.y += p.vy * p.age;
+      sprite.position.z += p.vz * p.age;
+      parts.push(p);
+    }
+    return parts;
+  }
+
+  function ensureParticles() {
+    if (particleGroup) return;
+    particleGroup = new THREE.Group();
+    group.add(particleGroup); // fuera de bodyGroup: el humo no balancea
+    smokeParts = makeParts(22, false);
+    fireParts = makeParts(16, true);
+  }
+
+  const fireHot = new THREE.Color(0xffd23c);
+  const fireCool = new THREE.Color(0xd63c14);
+  function stepParts(parts, dt, emit, intensity, isFire) {
+    for (const p of parts) {
+      if (p.age >= p.life) {
+        if (!emit) { p.sprite.visible = false; continue; }
+        resetParticle(p, isFire);
+      }
+      p.age += dt;
+      const k = p.age / p.life;
+      if (k >= 1) { p.sprite.visible = false; p.mat.opacity = 0; continue; }
+      p.vy += (isFire ? 1.4 : 0.5) * dt;
+      p.vx += Math.sin(clock * 2.6 + p.seed) * 0.22 * dt;
+      p.sprite.position.x += p.vx * dt;
+      p.sprite.position.y += p.vy * dt;
+      p.sprite.position.z += p.vz * dt;
+      const grow = isFire ? (0.65 + 1.1 * k) * (1 - 0.35 * k) : 0.5 + 2.1 * k;
+      const sc = p.size * grow * (0.65 + 0.55 * intensity);
+      p.sprite.scale.set(sc, sc * (isFire ? 1.3 : 1), 1);
+      const env = k < 0.14 ? k / 0.14 : 1 - (k - 0.14) / 0.86;
+      p.mat.opacity = p.maxOpacity * intensity * env;
+      p.mat.rotation += p.spin * dt;
+      if (isFire) p.mat.color.copy(fireHot).lerp(fireCool, k);
+      p.sprite.visible = true;
+    }
+  }
+
+  function stepParticles(dt) {
+    if (dt <= 0) return;
+    if (destroyed && smokeTimer > 0) smokeTimer -= dt;
+    const smokeEmit = destroyed ? smokeTimer > 0 : damage >= 0.55;
+    const fireEmit = !destroyed && damage >= 0.85;
+    if (!particleGroup && !smokeEmit && !fireEmit) return;
+    ensureParticles();
+    const smokeI = destroyed
+      ? clamp(smokeTimer / 4.5, 0, 1) * 0.8
+      : clamp((damage - 0.5) / 0.5, 0.25, 1);
+    const fireI = clamp((damage - 0.8) / 0.2, 0.3, 1);
+    stepParts(smokeParts, dt, smokeEmit, smokeI, false);
+    stepParts(fireParts, dt, fireEmit, fireI, true);
+  }
+
+  // ------------------------------------------------------------ daño
+  function applyDamage() {
+    const L = damage;
+    paint.color.copy(paintBase).lerp(CHAR, L * 0.62);
+    paint.roughness = paintRoughBase + (0.92 - paintRoughBase) * L;
+    const gt = clamp((L - 0.3) / 0.7, 0, 1); // cristal roto: lechoso y opaco
+    for (const b of glassBase) {
+      b.mat.color.copy(b.color).lerp(GLASS_BROKEN, gt);
+      b.mat.opacity = b.opacity + (0.64 - b.opacity) * gt;
+      b.mat.roughness = b.roughness + 0.5 * gt;
+    }
+    const zCrush = Math.min(0.055, 0.34 / dimensions.length);
+    for (const part of reg.damageParts) {
+      const { mesh, kind, basePos, baseRot, baseScale } = part;
+      if (kind === 'body') { // frente aplastado, laterales hundidos
+        mesh.scale.set(
+          baseScale.x * (1 - 0.035 * L),
+          baseScale.y * (1 - 0.025 * L),
+          baseScale.z * (1 - zCrush * L),
+        );
+        mesh.position.set(basePos.x, basePos.y - 0.03 * L,
+          basePos.z - (dimensions.length / 2) * zCrush * L);
+        mesh.rotation.set(baseRot.x + 0.035 * L, baseRot.y, baseRot.z + 0.025 * L);
+      } else if (kind === 'frontClip') { // frontal entero hundido y caído
+        mesh.position.set(basePos.x, basePos.y - 0.04 * L, basePos.z - 0.24 * L);
+        mesh.rotation.set(baseRot.x + 0.035 * L, baseRot.y, baseRot.z + 0.02 * L);
+        mesh.scale.set(baseScale.x * (1 - 0.03 * L),
+          baseScale.y * (1 - 0.08 * L), baseScale.z);
+      } else if (kind === 'front') { // piezas frontales sueltas (bus/moto)
+        const dz = 0.22 * Math.min(1, dimensions.length / 4.7);
+        mesh.position.set(basePos.x, basePos.y - 0.05 * L, basePos.z - dz * L);
+        mesh.rotation.set(baseRot.x + 0.14 * L, baseRot.y, baseRot.z + 0.05 * L);
+        mesh.scale.set(baseScale.x * (1 - 0.06 * L),
+          baseScale.y * (1 - 0.28 * L), baseScale.z);
+      } else if (kind === 'rear') {
+        mesh.position.set(basePos.x, basePos.y - 0.04 * L, basePos.z + 0.16 * L);
+        mesh.rotation.set(baseRot.x - 0.1 * L, baseRot.y, baseRot.z - 0.04 * L);
+        mesh.scale.set(baseScale.x * (1 - 0.05 * L),
+          baseScale.y * (1 - 0.22 * L), baseScale.z);
+      } else if (kind === 'roof') { // techo hundido
+        mesh.position.set(basePos.x, basePos.y - 0.07 * L * L, basePos.z);
+        mesh.rotation.set(baseRot.x, baseRot.y, baseRot.z + 0.035 * L);
+        mesh.scale.set(baseScale.x * (1 - 0.04 * L), baseScale.y, baseScale.z);
+      }
+    }
+    applyDoors();
+    refreshLights();
+    if (L >= 0.55) ensureParticles();
+  }
+
+  function setDamage(level) {
+    if (destroyed) return;
+    damage = clamp(Number(level) || 0, 0, 1);
+    applyDamage();
+  }
+
+  function setDestroyed() {
+    if (destroyed) return;
+    destroyed = true;
+    damage = 1;
+    driverDoorT = 1;
+    smokeTimer = 4.5; // humea unos segundos y se apaga
+    applyDamage();
+    for (const b of glassBase) { b.mat.color.set(0x14181c); b.mat.opacity = 0.82; }
+    // Ennegrecido total clonando los materiales de ESTA instancia: los
+    // compartidos con otros vehículos no se tocan.
+    const cloned = new Map();
+    const blacken = (mat) => {
+      if (!mat || mat.isSpriteMaterial) return mat;
+      let c = cloned.get(mat);
+      if (!c) {
+        c = mat.clone();
+        if (c.color) c.color.multiplyScalar(0.16);
+        if ('roughness' in c) c.roughness = 0.95;
+        if ('metalness' in c) c.metalness *= 0.25;
+        if ('emissiveIntensity' in c) c.emissiveIntensity *= 0.08;
+        cloned.set(mat, c);
+      }
+      return c;
+    };
+    group.traverse((node) => {
+      if (!node.isMesh || node.userData.noBlacken) return;
+      node.material = Array.isArray(node.material)
+        ? node.material.map(blacken) : blacken(node.material);
+    });
+    ensureParticles();
+    refreshLights();
+    applyDoors(); // puertas abiertas
+  }
+
+  // ------------------------------------------------- actualización visual
+  // state {speed, steerAngle, wheelSpin, bodyRoll, bodyPitch, suspension}
+  // con las convenciones de physics.js/main.js V1: steerAngle>0 derecha
+  // (pivote.rotation.y = -steerAngle), bodyPitch>0 morro arriba
+  // (rotation.x = -bodyPitch), bodyRoll tal cual en rotation.z y
+  // suspension = desplazamiento vertical de la carrocería en metros.
+  function updateVisual(dt, state = {}) {
+    dt = clamp(Number(dt) || 0, 0, 0.1);
+    clock += dt;
+    visualDriven = true;
+    const speed = Number(state.speed) || 0;
+    lastSpeed = speed;
+    const steer = clamp(Number(state.steerAngle) || 0, -0.7, 0.7);
+    if (state.wheelSpin !== undefined && state.wheelSpin !== null) {
+      spin = Number(state.wheelSpin) || 0;
+    } else {
+      spin += (speed / (reg.wheelR || 0.35)) * dt;
+    }
+    for (const w of uniqueWheels) w.rotation.x = spin;
+    for (const p of uniquePivots) p.rotation.y = -steer;
+    if (reg.steering) reg.steering.rotation.z = steer * 2.4;
+    let roll = clamp(Number(state.bodyRoll) || 0, -0.4, 0.4);
+    if (type === 'motorcycle') { // inclinación en curva según giro/velocidad
+      roll = clamp(roll + clamp(steer * Math.abs(speed) * 0.055, -0.55, 0.55),
+        -0.65, 0.65);
+      for (const p of uniquePivots) p.rotation.z = roll * 0.85;
+    }
+    bodyGroup.rotation.z = roll;
+    bodyGroup.rotation.x = -clamp(Number(state.bodyPitch) || 0, -0.35, 0.35);
+    const suspTarget = clamp(Number(state.suspension) || 0, -0.14, 0.18);
+    susp = dt === 0 ? suspTarget : susp + (suspTarget - susp) * Math.min(1, dt * 16);
+    bodyGroup.position.y = BODY_PIVOT_Y + susp;
+    if (headOn && damage > 0.8 && !destroyed) { // faro dañado parpadea
+      lights.head.emissiveIntensity =
+        (Math.sin(clock * 37) + Math.sin(clock * 61) > 0.4) ? 0.25 : 1.6;
+    }
+    if (built.update) built.update(clock); // barra policial
+    stepParticles(dt);
+  }
+
+  group.userData.type = type;
+  group.userData.dimensions = dimensions;
+  // main.js V1 llama userData.update(t) si existe: parpadeo policial y
+  // partículas de tráfico (si updateVisual ya avanzó este frame, no dobla).
+  group.userData.update = (t) => {
+    if (built.update) built.update(t);
+    const dt = lastUserT === null ? 0 : clamp(t - lastUserT, 0, 0.1);
+    lastUserT = t;
+    if (visualDriven) { visualDriven = false; return; }
+    clock += dt;
+    stepParticles(dt);
+  };
+
+  const vehicle = {
+    group,
     type,
-    dimensions: { ...spec.dimensions },
+    dimensions,
     wheels: built.wheels,
     steerPivots: built.steerPivots,
-    setBrakeLights(on) { lights.brake.emissiveIntensity = on ? 2.8 : 0.35; },
-    setHeadlights(on) { lights.head.emissiveIntensity = on ? 2.4 : 0.18; },
-    setReverseLights(on) { lights.reverse.emissiveIntensity = on ? 2.0 : 0.05; },
+    bodyGroup,
+    steeringWheel: reg.steering,
+    driverDoorPivot: reg.driverDoor,
+    setBrakeLights(on) { brakeOn = !!on; refreshLights(); },
+    setHeadlights(on) { headOn = !!on; refreshLights(); },
+    setReverseLights(on) { reverseOn = !!on; refreshLights(); },
+    setDriverDoor(t) { driverDoorT = clamp(Number(t) || 0, 0, 1); applyDoors(); },
+    setDamage,
+    setDestroyed,
+    updateVisual,
     topSpeed: spec.topSpeed,
     acceleration: spec.acceleration,
   };
+  Object.defineProperties(vehicle, {
+    damage: { get: () => damage },
+    destroyed: { get: () => destroyed },
+    driverDoor: { get: () => driverDoorT },
+  });
+  return vehicle;
 }
