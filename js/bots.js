@@ -8,7 +8,9 @@
 // Peatones por aceras a 11 m del centro de la calle, cruzando por las esquinas.
 //
 // Sin assets ni dependencias salvo three (solo utilidades matemáticas).
-import * as THREE from 'three';
+// V2: peatones que reaccionan a disparos/apuntado, tráfico con claxon y
+// huida, y PoliceController (persecución, embestida moderada y bust).
+import * as THREE from '../lib/three.module.js';
 
 // ---------------------------------------------------------------- utilidades
 const clamp = (v, a, b) => THREE.MathUtils.clamp(v, a, b);
@@ -66,6 +68,106 @@ class VelocityTracker {
     }
     this.last = { x: player.x, z: player.z };
     this.speed = Math.hypot(this.vx, this.vz);
+  }
+}
+
+// ¿La amenaza (disparos) sigue activa? `until` se compara con el reloj de
+// context.time si main lo pasa; si no, con el tiempo interno del controlador.
+// Sin `until`, la amenaza dura mientras main la siga pasando.
+function activeThreat(context, internalTime) {
+  const t = context && context.threat;
+  if (!t || typeof t.x !== 'number' || typeof t.z !== 'number') return null;
+  if (typeof t.until !== 'number') return t;
+  const now = typeof context.time === 'number' ? context.time : internalTime;
+  if (t.until > 1e11) return Date.now() < t.until ? t : null; // epoch ms
+  return now < t.until ? t : null;
+}
+
+// Peatón fuera de juego: muerto o en ragdoll (en person, su userData o el
+// del grupo, según quién lo marque). No se le mueve ni se le anima.
+function personIgnored(person) {
+  if (!person) return true;
+  const g = person.group;
+  return person.ragdollActive === true || person.dead === true ||
+    (person.userData && (person.userData.dead === true || person.userData.ragdollActive === true)) ||
+    (g && g.userData && (g.userData.dead === true || g.userData.ragdollActive === true));
+}
+
+function vehicleDisabled(vehicle) {
+  return !!(vehicle && vehicle.group && vehicle.group.userData &&
+    vehicle.group.userData.disabled === true);
+}
+
+// Velocidad {x,z} de un vehículo ajeno a partir de lo que exponga:
+// vx/vz, userData.traffic {speed,heading} o speed+heading sueltos.
+function vehicleVelocity(v) {
+  if (!v) return { x: 0, z: 0 };
+  if (typeof v.vx === 'number' || typeof v.vz === 'number') {
+    return { x: v.vx || 0, z: v.vz || 0 };
+  }
+  const t = (v.userData && v.userData.traffic) ||
+    (v.group && v.group.userData && v.group.userData.traffic);
+  const speed = t && typeof t.speed === 'number' ? t.speed
+    : (typeof v.speed === 'number' ? v.speed : 0);
+  const heading = t && typeof t.heading === 'number' ? t.heading
+    : (typeof v.heading === 'number' ? v.heading
+      : (v.group && v.group.rotation ? v.group.rotation.y : 0));
+  return { x: Math.sin(heading) * speed, z: Math.cos(heading) * speed };
+}
+
+function vehiclePos(v) {
+  if (!v) return null;
+  if (v.group && v.group.position) return v.group.position;
+  if (typeof v.x === 'number' && typeof v.z === 'number') return v;
+  return null;
+}
+
+// Sincroniza un vehículo con su estado cinemático. Si el modelo V2 trae
+// updateVisual(dt, state) se usa para ruedas/dirección/balanceo (y no se
+// tocan ruedas ni roll/pitch a mano, para no duplicar); si no, método V1.
+function syncVehicleVisual(vehicle, pos, heading, state, dt) {
+  const group = vehicle.group;
+  setGroupPos(group, pos.x, 0, pos.z);
+  if (group && group.rotation) {
+    group.rotation.order = 'YXZ';
+    group.rotation.y = heading;
+  }
+  if (typeof vehicle.updateVisual === 'function') {
+    if (group && group.rotation) { group.rotation.x = 0; group.rotation.z = 0; }
+    vehicle.updateVisual(dt || 0, {
+      speed: state.speed,
+      steerAngle: state.steerAngle,
+      steer: state.steerAngle,
+      wheelSpin: state.wheelSpin,
+      bodyRoll: state.bodyRoll || 0,
+      bodyPitch: state.bodyPitch || 0,
+      suspension: state.suspension || 0,
+    });
+  } else {
+    if (group && group.rotation) {
+      group.rotation.z = state.bodyRoll || 0;
+      group.rotation.x = state.bodyPitch || 0;
+    }
+    if (vehicle.wheels) {
+      for (const key of ['fl', 'fr', 'rl', 'rr']) {
+        const w = vehicle.wheels[key];
+        if (w && w.rotation) w.rotation.x = state.wheelSpin;
+      }
+    }
+    if (vehicle.steerPivots) {
+      for (const key of ['fl', 'fr']) {
+        const p = vehicle.steerPivots[key];
+        if (p && p.rotation) p.rotation.y = state.steerAngle;
+      }
+    }
+  }
+  if (!vehicle.userData) vehicle.userData = {};
+  if (!vehicle.userData.traffic) vehicle.userData.traffic = { speed: 0, heading: 0 };
+  vehicle.userData.traffic.speed = state.speed;
+  vehicle.userData.traffic.heading = heading;
+  if (group) {
+    if (!group.userData) group.userData = {};
+    group.userData.traffic = vehicle.userData.traffic;
   }
 }
 
@@ -138,6 +240,7 @@ export class TrafficController {
       brakeOn: false, stoppedTime: 0, reactTimer: 0, yieldTime: 0,
       lastReason: 'cruise', lastBlocking: null,
       lastGroupPos: null, estVel: { x: 0, z: 0 },
+      honkCooldown: 0, honkCount: 0, panicTime: 0, wasDisabled: false,
     };
     this._spawn(bot);
     bot.speed = bot.targetSpeed * (0.45 + rng() * 0.3); // ya viene circulando
@@ -499,8 +602,14 @@ export class TrafficController {
   // Velocidad deseada: crucero limitado por giro, semáforo, ceda el paso,
   // vehículo/obstáculo/peatón delante y peatones cruzando cerca del carril.
   _plan(bot, context, candidates, distCenter) {
-    let desired = bot.targetSpeed;
-    let reason = 'cruise';
+    // Pánico por disparos cercanos: huir acelerando. Los límites de giro,
+    // obstáculo y semáforo de abajo siguen mandando (no se salta rojos ni
+    // atropella por huir).
+    const fleeing = bot.panicTime > 0;
+    let desired = fleeing
+      ? Math.min(bot.targetSpeed * 1.55 + 2.5, bot.type === 'bus' ? 13 : 19.5)
+      : bot.targetSpeed;
+    let reason = fleeing ? 'flee' : 'cruise';
     let brakeHard = false;
     let blocking = null;
 
@@ -676,6 +785,71 @@ export class TrafficController {
     }
   }
 
+  // Al recuperar un coche que estuvo disabled (robado y abandonado), se
+  // reengancha al carril más cercano según su rumbo, sin teletransportarse
+  // a su carril antiguo.
+  _resyncToLane(bot) {
+    const group = bot.vehicle.group;
+    const p = (group && group.position) || bot.pos;
+    const heading = group && group.rotation ? group.rotation.y : bot.heading;
+    const fx = Math.sin(heading), fz = Math.cos(heading);
+    let nearest = this.roadCoords[0];
+    if (Math.abs(fz) >= Math.abs(fx)) {
+      bot.axis = 'ns';
+      bot.dir = fz >= 0 ? DIR_N : DIR_S;
+      for (const r of this.roadCoords) if (Math.abs(p.x - r) < Math.abs(p.x - nearest)) nearest = r;
+      bot.road = nearest;
+      bot.s = p.z;
+    } else {
+      bot.axis = 'ew';
+      bot.dir = fx >= 0 ? DIR_E : DIR_W;
+      for (const r of this.roadCoords) if (Math.abs(p.z - r) < Math.abs(p.z - nearest)) nearest = r;
+      bot.road = nearest;
+      bot.s = p.x;
+    }
+    const right = rightOf(bot.dir);
+    const lateral = bot.axis === 'ns' ? (p.x - bot.road) * right.x : (p.z - bot.road) * right.z;
+    bot.latOffset = clamp(lateral - this.laneOffset, -4.2, 2.5);
+    bot.latTarget = 0; bot.latVel = 0;
+    bot.pos = { x: p.x, z: p.z };
+    bot.heading = headingOf(bot.dir);
+    bot.speed = clamp(bot.estVel.x * bot.dir.x + bot.estVel.z * bot.dir.z, 0, bot.targetSpeed);
+    bot.phase = 'approach';
+    bot.maneuver = null; bot.decided = false; bot.committed = false;
+    bot.intersection = null; bot.arc = null;
+    bot.overtaking = false; bot.stoppedTime = 0; bot.panicTime = 0;
+    bot.nextCross = this._nextCross(bot);
+  }
+
+  // Claxon: jugador cruzándose o parado en nuestro carril por delante.
+  // No pita a un coche que circula delante en el mismo sentido.
+  _maybeHonk(bot, context) {
+    const player = context.player;
+    if (!player || bot.honkCooldown > 0) return;
+    const f = { x: Math.sin(bot.heading), z: Math.cos(bot.heading) };
+    const r = rightOf(f);
+    const dx = player.x - bot.pos.x, dz = player.z - bot.pos.z;
+    const long = dx * f.x + dz * f.z;
+    const lat = Math.abs(dx * r.x + dz * r.z);
+    if (long < 1.2 || long > 24 || lat > 2.4) return;
+    const pv = this._playerVel;
+    const playerLatVel = Math.abs(pv.vx * r.x + pv.vz * r.z);
+    const playerLongVel = pv.vx * f.x + pv.vz * f.z;
+    const onFootOrSlow = pv.speed < 6 && Math.abs(player.speed || 0) < 7;
+    const cuttingIn = playerLatVel > 1.6 && playerLongVel < bot.speed + 1;
+    const stoppedBehind = bot.speed < 0.4 && long < 13 && pv.speed < 2.5;
+    if (!onFootOrSlow && !cuttingIn && !stoppedBehind) return;
+    if (bot.speed < 0.4 && !stoppedBehind) return;
+    // Parado tras el jugador: esperar un poco antes de pitar (no al instante
+    // de frenar); en marcha cruzándose: pitar ya.
+    if (stoppedBehind && bot.stoppedTime < 0.7) return;
+    bot.honkCooldown = 2.6 + this.rng() * 1.6;
+    bot.honkCount++;
+    if (typeof context.onHonk === 'function') {
+      try { context.onHonk(bot.vehicle); } catch (e) { /* el claxon no rompe el juego */ }
+    }
+  }
+
   _updateBot(bot, dt, context) {
     const group = bot.vehicle.group;
     // Robado por el jugador: ignorarlo por completo (no moverlo ni tocar luces).
@@ -687,9 +861,19 @@ export class TrafficController {
       }
       bot.lastGroupPos = { x: p.x, z: p.z };
       bot.pos = { x: p.x, z: p.z }; // para que los demás lo eviten donde esté
+      bot.wasDisabled = true;
       return;
     }
+    if (bot.wasDisabled) { bot.wasDisabled = false; this._resyncToLane(bot); }
     bot.lastGroupPos = { ...bot.pos };
+    bot.honkCooldown = Math.max(0, bot.honkCooldown - dt);
+    // Disparos cerca: pánico unos segundos (se refresca mientras dure).
+    const threat = activeThreat(context, this.time);
+    if (threat && Math.hypot(threat.x - bot.pos.x, threat.z - bot.pos.z) < 38) {
+      bot.panicTime = Math.max(bot.panicTime, 2.8 + this.rng() * 1.4);
+    } else {
+      bot.panicTime = Math.max(0, bot.panicTime - dt);
+    }
 
     // --- transiciones de fase / decisiones
     let distCenter = null;
@@ -730,10 +914,11 @@ export class TrafficController {
     bot.lastReason = plan.reason;
     bot.lastBlocking = plan.blocking;
     if (plan.reason === 'yield') bot.yieldTime += dt; else if (bot.phase !== 'approach') bot.yieldTime = 0;
+    this._maybeHonk(bot, context);
 
     // Tiempo de reacción al arrancar (semáforo en verde, cola que se mueve).
     let desired = plan.desired;
-    if (bot.speed < 0.05 && desired > 0.6) {
+    if (bot.speed < 0.05 && desired > 0.6 && bot.panicTime <= 0) {
       if (bot.reactTimer > 0) { bot.reactTimer -= dt; desired = 0; }
     } else if (bot.speed > 0.6) {
       bot.reactTimer = 0.15 + this.rng() * 0.45; // listo para la próxima parada
@@ -742,6 +927,7 @@ export class TrafficController {
     // --- aceleración / frenada con jerk limitado
     let accelMax = bot.accelMax;
     if (bot.speed > bot.targetSpeed * 0.72) accelMax *= 0.55;
+    if (bot.panicTime > 0 && desired > bot.speed) accelMax *= 1.7; // salir pitando
     const brakeMax = plan.brakeHard ? 6.4 : (desired === 0 && bot.speed < 2 ? 2.6 : 3.7);
     const commanded = clamp((desired - bot.speed) * (desired < bot.speed ? 1.7 : 1.25),
       -brakeMax, accelMax);
@@ -822,7 +1008,7 @@ export class TrafficController {
     bot.steerAngle = lerp(bot.steerAngle, steerTarget, clamp(dt * 8, 0, 1));
 
     const wantBrake = bot.accelActual < -0.55 ||
-      (bot.speed < 0.05 && desired < 0.05 && plan.reason !== 'cruise') ||
+      (bot.speed < 0.45 && desired < 0.65 && plan.reason !== 'cruise' && plan.reason !== 'flee') ||
       desired < bot.speed - 1.1;
     if (wantBrake !== bot.brakeOn) {
       bot.brakeOn = wantBrake;
@@ -832,37 +1018,18 @@ export class TrafficController {
   }
 
   _sync(bot, dt) {
-    const v = bot.vehicle, group = v.group;
-    setGroupPos(group, bot.pos.x, 0, bot.pos.z);
-    if (group && group.rotation) {
-      group.rotation.order = 'YXZ';
-      group.rotation.y = bot.heading;
-      // Balanceo e inclinación sutiles según giro y aceleración.
-      const rollCap = bot.type === 'motorcycle' ? 0.32 : 0.045;
+    const rollCap = bot.type === 'motorcycle' ? 0.32 : 0.045;
+    syncVehicleVisual(bot.vehicle, bot.pos, bot.heading, {
+      speed: bot.speed,
+      steerAngle: bot.steerAngle,
+      wheelSpin: bot.wheelSpin,
       // Coche: balanceo hacia fuera. Moto: inclinación hacia dentro del giro.
-      group.rotation.z = clamp(bot.headingRate * bot.speed * (bot.type === 'motorcycle' ? -0.045 : 0.006), -rollCap, rollCap);
-      group.rotation.x = clamp(-bot.accelActual * 0.009, -0.03, 0.035);
-    }
-    if (v.wheels) {
-      for (const key of ['fl', 'fr', 'rl', 'rr']) {
-        const w = v.wheels[key];
-        if (w && w.rotation) w.rotation.x = bot.wheelSpin;
-      }
-    }
-    if (v.steerPivots) {
-      for (const key of ['fl', 'fr']) {
-        const p = v.steerPivots[key];
-        if (p && p.rotation) p.rotation.y = bot.steerAngle;
-      }
-    }
-    if (!v.userData) v.userData = {};
-    if (!v.userData.traffic) v.userData.traffic = { speed: 0, heading: 0 };
-    v.userData.traffic.speed = bot.speed;
-    v.userData.traffic.heading = bot.heading;
-    if (group) {
-      if (!group.userData) group.userData = {};
-      group.userData.traffic = v.userData.traffic;
-    }
+      bodyRoll: clamp(bot.headingRate * bot.speed * (bot.type === 'motorcycle' ? -0.045 : 0.006), -rollCap, rollCap),
+      bodyPitch: clamp(-bot.accelActual * 0.009, -0.03, 0.035),
+      suspension: clamp(bot.accelActual * 0.012, -0.04, 0.04),
+    }, dt);
+    bot.vehicle.userData.traffic.panic = bot.panicTime > 0;
+    bot.vehicle.userData.traffic.honks = bot.honkCount;
   }
 }
 
@@ -915,17 +1082,27 @@ export class PedestrianController {
   _addPed(person, initial) {
     const rng = this.rng;
     const jogger = rng() < 0.16;
+    const runner = !jogger && rng() < 0.08; // corredor de verdad, no paseante
+    const phoneUser = rng() < 0.3;          // se para a mirar el móvil
     const bot = {
       person,
       pos: { x: 0, z: 0 }, y: this.sidewalkHeight,
       vel: { x: 0, z: 0 }, speed: 0, heading: 0,
-      walkSpeed: jogger ? 2.6 + rng() * 0.7 : 1.15 + rng() * 0.75,
-      runSpeed: 4.4 + rng() * 1.1,
-      jogger,
+      walkSpeed: runner ? 3.1 + rng() * 0.6
+        : jogger ? 2.6 + rng() * 0.7 : 1.15 + rng() * 0.75,
+      runSpeed: 4.4 + rng() * 1.1 + (runner ? 0.7 : 0),
+      jogger: jogger || runner,
+      phoneUser,
+      brave: rng(), // 0 cobarde (manos arriba) .. 1 valiente (huye corriendo)
       fromNode: null, targetNode: null, segmentDir: DIR_N, crossing: false,
       offset: 0.6, lastCrossing: false,
-      state: 'walk', // walk | waitCross | pause | flee
+      // walk | waitCross | pause | phone | flee | surrender
+      state: 'walk',
       stateTimer: 0, waitTime: 0, fleeDir: { x: 1, z: 0 }, fleeCooldown: 0,
+      fleeFrom: null, panicTime: 0, flinchTimer: 0, aimReacted: false,
+      surrenderTimer: 0, wasIgnored: false, stuckTime: 0,
+      phoneTimer: phoneUser ? 5 + rng() * 18 : Infinity,
+      pose: { punch: 0, aim: false, hurt: 0, carry: false, handsUp: false, phone: false },
       phase: rng() * Math.PI * 2,
       pauseChance: 0.05 + rng() * 0.07,
     };
@@ -982,8 +1159,10 @@ export class PedestrianController {
     bot.pos = { ...best.pos };
     bot.heading = headingOf(best.dir);
     // Algunos empiezan parados (mirando el móvil, charlando) y luego echan a andar.
-    if (rng() < 0.15) { bot.state = 'pause'; bot.stateTimer = 2 + rng() * 5; }
-    else bot.state = 'walk';
+    if (rng() < 0.15) {
+      bot.state = bot.phoneUser ? 'phone' : 'pause';
+      bot.stateTimer = 2 + rng() * 5;
+    } else bot.state = 'walk';
   }
 
   _neighborNode(node, dir) {
@@ -1036,11 +1215,13 @@ export class PedestrianController {
     bot.offset = 0.35 + rng() * 0.65; // circular por la derecha de la acera
     if (chosen.crossing) {
       bot.state = 'waitCross';       // mirar a ambos lados antes de cruzar
-      bot.stateTimer = 0.35 + rng() * 0.8;
+      // Los de móvil miran menos rato (distraídos), pero miran.
+      bot.stateTimer = (0.35 + rng() * 0.8) * (bot.phoneUser ? 0.6 : 1);
       bot.waitTime = 0;
-    } else if (rng() < bot.pauseChance) {
-      bot.state = 'pause';           // pararse un momento en la esquina
-      bot.stateTimer = 1.2 + rng() * 2.6;
+    } else if (rng() < bot.pauseChance + (bot.phoneUser ? 0.06 : 0)) {
+      // Pararse un momento en la esquina; los de móvil, a mirar la pantalla.
+      bot.state = bot.phoneUser && rng() < 0.75 ? 'phone' : 'pause';
+      bot.stateTimer = bot.state === 'phone' ? 2.5 + rng() * 4.5 : 1.2 + rng() * 2.6;
     } else {
       bot.state = 'walk';
     }
@@ -1054,23 +1235,192 @@ export class PedestrianController {
     };
   }
 
-  // ¿Viene el jugador rápido hacia el paso de cebra que quiero cruzar?
-  _crossingHazard(bot, context) {
+  // Distancia a la franja pública (calzada + acera) más cercana: los
+  // edificios viven dentro de las manzanas, fuera de estas franjas.
+  _publicDist(x, z) {
+    let best = Infinity;
+    for (const r of this.roadCoords) {
+      best = Math.min(best, Math.abs(x - r), Math.abs(z - r));
+    }
+    return best;
+  }
+
+  _isPublic(x, z) {
+    return this._publicDist(x, z) <= this.sidewalkOffset + 1.35;
+  }
+
+  // Movimiento sin atravesar edificios: si el paso sale de la franja
+  // pública, se desliza por un eje; si ya estaba fuera (atropellado,
+  // teletransporte), se le deja volver hacia la calle.
+  _constrainMove(prev, next) {
+    if (this._isPublic(next.x, next.z)) return next;
+    if (!this._isPublic(prev.x, prev.z)) {
+      return this._publicDist(next.x, next.z) < this._publicDist(prev.x, prev.z)
+        ? next : prev;
+    }
+    if (this._isPublic(next.x, prev.z)) return { x: next.x, z: prev.z };
+    if (this._isPublic(prev.x, next.z)) return { x: prev.x, z: next.z };
+    return prev;
+  }
+
+  // Dirección de huida que no apunte a una pared: prueba giros crecientes
+  // y se queda con la opción pública que más se aleja del peligro.
+  _safeFleeDir(bot, dir, from) {
+    const away = from
+      ? { x: bot.pos.x - from.x, z: bot.pos.z - from.z } : dir;
+    const awayLen = Math.hypot(away.x, away.z) || 1;
+    let best = null, bestScore = -Infinity;
+    for (const deg of [0, 40, -40, 80, -80, 120, -120, 160, -160]) {
+      const a = deg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+      const d = { x: dir.x * c - dir.z * s, z: dir.x * s + dir.z * c };
+      const probeX = bot.pos.x + d.x * 2.6, probeZ = bot.pos.z + d.z * 2.6;
+      if (!this._isPublic(probeX, probeZ) && this._isPublic(bot.pos.x, bot.pos.z)) continue;
+      const score = (d.x * away.x + d.z * away.z) / awayLen - Math.abs(deg) * 0.0015;
+      if (score > bestScore) { bestScore = score; best = d; }
+    }
+    return best || { ...bot.segmentDir };
+  }
+
+  _startFlee(bot, dir, from, duration) {
+    const len = Math.hypot(dir.x, dir.z) || 1;
+    const unit = { x: dir.x / len, z: dir.z / len };
+    bot.fleeDir = this._safeFleeDir(bot, unit, from);
+    bot.fleeFrom = from ? { x: from.x, z: from.z } : null;
+    bot.state = 'flee';
+    bot.stateTimer = duration;
+    bot.panicTime = Math.max(bot.panicTime, duration);
+    bot.flinchTimer = Math.max(bot.flinchTimer, 0.45);
+    bot.aimReacted = true;
+  }
+
+  // Coche rápido que viene hacia mí: el jugador (velocidad estimada o
+  // declarada) y, si main los pasa, context.vehicles de tráfico/policía.
+  // Devuelve {dir, from} de huida o null.
+  _fastCarDanger(bot, context) {
+    const sources = [];
     const player = context.player;
-    if (!player) return false;
-    const pv = this._playerVel;
-    if (pv.speed < 4) return false; // parado o despacio: cede / no hay peligro
+    if (player) {
+      const pv = this._playerVel;
+      sources.push({
+        x: player.x, z: player.z, vx: pv.vx, vz: pv.vz,
+        declared: Math.abs(player.speed || 0),
+      });
+    }
+    if (Array.isArray(context.vehicles)) {
+      for (const v of context.vehicles) {
+        if (!v || vehicleDisabled(v)) continue;
+        const p = vehiclePos(v);
+        if (!p) continue;
+        if (Math.hypot(p.x - bot.pos.x, p.z - bot.pos.z) > 34) continue;
+        const vel = vehicleVelocity(v);
+        sources.push({ x: p.x, z: p.z, vx: vel.x, vz: vel.z, declared: Math.hypot(vel.x, vel.z) });
+      }
+    }
+    for (const s of sources) {
+      const dx = bot.pos.x - s.x, dz = bot.pos.z - s.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 30 || dist < 0.01) continue;
+      const speed = Math.hypot(s.vx, s.vz);
+      if (speed > 6.5) {
+        const tClosest = (dx * s.vx + dz * s.vz) / (speed * speed);
+        if (tClosest > 0 && tClosest < 3) {
+          const miss = Math.hypot(dx - s.vx * tClosest, dz - s.vz * tClosest);
+          if (miss < 3.4 || (speed > 11 && miss < 5.5 && dist < 17)) {
+            if (bot.crossing && bot.state === 'walk') {
+              // Cruzando: a la acera más cercana, no quedarse en medio.
+              const target = this._targetPoint(bot);
+              const remaining = Math.hypot(target.x - bot.pos.x, target.z - bot.pos.z);
+              const segLen = Math.hypot(bot.targetNode.x - bot.fromNode.x,
+                bot.targetNode.z - bot.fromNode.z) || 1;
+              const sign = remaining < segLen * 0.55 ? 1 : -1;
+              return {
+                dir: { x: bot.segmentDir.x * sign, z: bot.segmentDir.z * sign },
+                from: s,
+              };
+            }
+            const px = -s.vz / speed, pz = s.vx / speed;
+            const side = (dx * px + dz * pz) >= 0 ? 1 : -1;
+            return {
+              dir: {
+                x: px * side + (dx / dist) * 0.55,
+                z: pz * side + (dz / dist) * 0.55,
+              },
+              from: s,
+            };
+          }
+        }
+      } else if (s.declared > 9 && dist < 13) {
+        // Velocidad declarada alta pero sin rumbo estimado aún: alejarse.
+        return { dir: { x: dx / dist, z: dz / dist }, from: s };
+      }
+    }
+    return null;
+  }
+
+  // ¿Viene alguien rápido hacia el paso de cebra que quiero cruzar?
+  // Mira al jugador y a context.vehicles si main los pasa.
+  _crossingHazard(bot, context) {
     const mid = {
       x: (bot.fromNode.x + bot.targetNode.x) / 2,
       z: (bot.fromNode.z + bot.targetNode.z) / 2,
     };
-    const dx = mid.x - player.x, dz = mid.z - player.z;
-    const dist = Math.hypot(dx, dz);
-    if (dist > 34) return false;
-    const tClosest = (dx * pv.vx + dz * pv.vz) / (pv.speed * pv.speed);
-    if (tClosest < 0 || tClosest > 3.6) return false;
-    const miss = Math.hypot(dx - pv.vx * tClosest, dz - pv.vz * tClosest);
-    return miss < 5;
+    const sources = [];
+    if (context.player) {
+      sources.push({
+        x: context.player.x, z: context.player.z,
+        vx: this._playerVel.vx, vz: this._playerVel.vz,
+      });
+    }
+    if (Array.isArray(context.vehicles)) {
+      for (const v of context.vehicles) {
+        if (!v || vehicleDisabled(v)) continue;
+        const p = vehiclePos(v);
+        if (!p) continue;
+        const vel = vehicleVelocity(v);
+        sources.push({ x: p.x, z: p.z, vx: vel.x, vz: vel.z });
+      }
+    }
+    for (const s of sources) {
+      const speed = Math.hypot(s.vx, s.vz);
+      if (speed < 4) continue; // parado o despacio: cede / no hay peligro
+      const dx = mid.x - s.x, dz = mid.z - s.z;
+      if (Math.hypot(dx, dz) > 36) continue;
+      const tClosest = (dx * s.vx + dz * s.vz) / (speed * speed);
+      if (tClosest < 0 || tClosest > 3.6) continue;
+      const miss = Math.hypot(dx - s.vx * tClosest, dz - s.vz * tClosest);
+      if (miss < 5) return true;
+    }
+    // Disparos cerca del cruce: ni se te ocurra cruzar.
+    const threat = activeThreat(context, this.time);
+    if (threat && Math.hypot(threat.x - mid.x, threat.z - mid.z) < 20) return true;
+    return false;
+  }
+
+  // Tras ragdoll/muerte temporal, al volver a estar activo se reengancha
+  // desde donde quedó el cuerpo, rumbo a la esquina más cercana.
+  _resyncAfterIgnore(bot) {
+    const group = bot.person.group;
+    const p = (group && group.position) || bot.pos;
+    bot.pos = { x: p.x, z: p.z };
+    bot.vel = { x: 0, z: 0 };
+    bot.speed = 0;
+    let best = null, bestDist = Infinity;
+    for (const x of this.lines) {
+      for (const z of this.lines) {
+        const d = Math.hypot(x - p.x, z - p.z);
+        if (d < bestDist) { bestDist = d; best = { x, z }; }
+      }
+    }
+    bot.fromNode = { x: p.x, z: p.z };
+    bot.targetNode = best || { x: p.x, z: p.z };
+    const dx = bot.targetNode.x - p.x, dz = bot.targetNode.z - p.z;
+    bot.segmentDir = Math.abs(dx) > Math.abs(dz)
+      ? { x: Math.sign(dx) || 1, z: 0 } : { x: 0, z: Math.sign(dz) || 1 };
+    bot.crossing = false;
+    bot.offset = 0.6;
+    bot.state = 'walk';
+    bot.panicTime = 0;
+    bot.aimReacted = false;
   }
 
   update(dt, context = {}) {
@@ -1085,50 +1435,118 @@ export class PedestrianController {
       for (const bot of this.bots) this._updatePed(bot, h, context);
     }
     for (const bot of this.bots) {
-      if (typeof bot.person.animate === 'function') bot.person.animate(time, bot.speed);
+      // Muerto o en ragdoll: ni moverlo (en _updatePed) ni animarlo.
+      if (personIgnored(bot.person)) continue;
+      if (typeof bot.person.animate !== 'function') continue;
+      // Pose V2 como tercer argumento solo si animate lo declara (V1 con
+      // animate(t, speed) sigue recibiendo exactamente dos argumentos).
+      if (bot.person.animate.length >= 3) bot.person.animate(time, bot.speed, bot.pose);
+      else bot.person.animate(time, bot.speed);
     }
   }
 
   _updatePed(bot, dt, context) {
     const group = bot.person.group;
-    if (group && group.userData && group.userData.disabled === true) return;
+    // Muerto, en ragdoll o desactivado: no moverlo ni animarlo.
+    if (personIgnored(bot.person) ||
+        (group && group.userData && group.userData.disabled === true)) {
+      bot.wasIgnored = true;
+      return;
+    }
+    if (bot.wasIgnored) { bot.wasIgnored = false; this._resyncAfterIgnore(bot); }
     bot.fleeCooldown = Math.max(0, bot.fleeCooldown - dt);
+    bot.panicTime = Math.max(0, bot.panicTime - dt);
+    bot.flinchTimer = Math.max(0, bot.flinchTimer - dt);
     const player = context.player;
     const pv = this._playerVel;
 
-    // --- huida: coche rápido que viene hacia mí
-    if (player && bot.state !== 'flee' && bot.fleeCooldown <= 0 && pv.speed > 6.5) {
+    // --- disparos cerca: huir alejándose del origen (con dispersión
+    // lateral por peatón para que no corran todos en fila).
+    const threat = activeThreat(context, this.time);
+    if (threat) {
+      const dx = bot.pos.x - threat.x, dz = bot.pos.z - threat.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 32) {
+        const side = Math.sin(bot.phase) >= 0 ? 1 : -1;
+        const dir = dist > 0.2
+          ? { x: dx / dist + (-dz / dist) * 0.32 * side, z: dz / dist + (dx / dist) * 0.32 * side }
+          : { ...bot.segmentDir };
+        if (bot.state === 'flee' && bot.fleeFrom &&
+            Math.hypot(bot.fleeFrom.x - threat.x, bot.fleeFrom.z - threat.z) < 2) {
+          bot.stateTimer = Math.max(bot.stateTimer, 1.3); // siguen los tiros
+          bot.panicTime = Math.max(bot.panicTime, 1.3);
+        } else {
+          this._startFlee(bot, dir, threat, 2.2 + this.rng() * 1.1);
+        }
+      }
+    }
+
+    // --- coche rápido que viene hacia mí (jugador o tráfico si viene en
+    // context.vehicles). También saca de la rendición: nadie se queda
+    // con las manos arriba delante de un coche.
+    if (bot.state !== 'flee' && bot.fleeCooldown <= 0) {
+      const danger = this._fastCarDanger(bot, context);
+      if (danger) {
+        this._startFlee(bot, danger.dir, danger.from, 1.15 + this.rng() * 0.7);
+        bot.fleeCooldown = 4;
+      }
+    }
+
+    // --- te están apuntando: manos arriba o huida, según distancia y
+    // valentía. Se decide una vez por episodio de apuntado.
+    let aimingAtMe = false;
+    if (player && player.aiming) {
       const dx = bot.pos.x - player.x, dz = bot.pos.z - player.z;
       const dist = Math.hypot(dx, dz);
-      if (dist < 30) {
-        const tClosest = (dx * pv.vx + dz * pv.vz) / (pv.speed * pv.speed);
-        if (tClosest > 0 && tClosest < 3) {
-          const missX = dx - pv.vx * tClosest, missZ = dz - pv.vz * tClosest;
-          const miss = Math.hypot(missX, missZ);
-          if (miss < 3.4 || (pv.speed > 11 && miss < 5.5 && dist < 17)) {
-            let fx, fz;
-            if (bot.crossing && bot.state === 'walk') {
-              // Cruzando: a la acera más cercana, no quedarse en medio.
-              const target = this._targetPoint(bot);
-              const remaining = Math.hypot(target.x - bot.pos.x, target.z - bot.pos.z);
-              const segLen = Math.hypot(bot.targetNode.x - bot.fromNode.x, bot.targetNode.z - bot.fromNode.z);
-              const dirSign = remaining < segLen * 0.55 ? 1 : -1;
-              fx = bot.segmentDir.x * dirSign;
-              fz = bot.segmentDir.z * dirSign;
-            } else {
-              // Perpendicular a la trayectoria del coche, alejándose de él.
-              const px = -pv.vz / pv.speed, pz = pv.vx / pv.speed;
-              const side = (dx * px + dz * pz) >= 0 ? 1 : -1;
-              fx = px * side + (dist > 0.1 ? dx / dist : 0) * 0.55;
-              fz = pz * side + (dist > 0.1 ? dz / dist : 0) * 0.55;
-            }
-            const len = Math.hypot(fx, fz) || 1;
-            bot.fleeDir = { x: fx / len, z: fz / len };
-            bot.state = 'flee';
-            bot.stateTimer = 1.1 + this.rng() * 0.7;
-            bot.fleeCooldown = 4;
+      if (dist < 18) {
+        aimingAtMe = true;
+        // Si main da el rumbo de apuntado, solo reacciona quien está en el cono.
+        const aimHeading = typeof player.aimHeading === 'number' ? player.aimHeading
+          : (typeof player.heading === 'number' ? player.heading : null);
+        if (aimHeading !== null && dist > 4) {
+          const toMe = Math.atan2(dx, dz);
+          if (Math.abs(angleDiff(toMe, aimHeading)) > 0.95) aimingAtMe = false;
+        }
+        if (aimingAtMe && !bot.aimReacted && bot.state !== 'flee') {
+          const base = dist < 7 ? 0.78 : dist < 12 ? 0.5 : 0.28;
+          const surrenderChance = clamp(base + (0.5 - bot.brave) * 0.55, 0.05, 0.95);
+          if (this.rng() < surrenderChance) {
+            bot.state = 'surrender';
+            bot.surrenderTimer = 0.7;
+            bot.flinchTimer = Math.max(bot.flinchTimer, 0.4);
+            bot.aimReacted = true;
+          } else {
+            const dir = dist > 0.2 ? { x: dx / dist, z: dz / dist } : { ...bot.segmentDir };
+            this._startFlee(bot, dir, player, 2.4 + this.rng() * 0.8);
           }
         }
+      }
+    }
+    if (!aimingAtMe && bot.state !== 'flee') bot.aimReacted = false;
+    if (bot.state === 'surrender') {
+      if (aimingAtMe) bot.surrenderTimer = 0.7;
+      else {
+        bot.surrenderTimer -= dt;
+        if (bot.surrenderTimer <= 0) {
+          // Deja de apuntar: salir corriendo si sigue cerca, si no, a lo suyo.
+          if (player && Math.hypot(bot.pos.x - player.x, bot.pos.z - player.z) < 11) {
+            const dx = bot.pos.x - player.x, dz = bot.pos.z - player.z;
+            const dist = Math.hypot(dx, dz) || 1;
+            this._startFlee(bot, { x: dx / dist, z: dz / dist }, player, 1.6);
+          } else {
+            bot.state = 'walk';
+          }
+        }
+      }
+    }
+
+    // Los de móvil se paran a mirarlo también a mitad de manzana.
+    if (bot.state === 'walk' && bot.phoneUser && !bot.crossing) {
+      bot.phoneTimer -= dt;
+      if (bot.phoneTimer <= 0) {
+        bot.state = 'phone';
+        bot.stateTimer = 2.5 + this.rng() * 4;
+        bot.phoneTimer = 18 + this.rng() * 26;
       }
     }
 
@@ -1136,10 +1554,19 @@ export class PedestrianController {
     let desiredVx = 0, desiredVz = 0;
     let lookHeading = null;
     if (bot.state === 'flee') {
-      desiredVx = bot.fleeDir.x * bot.runSpeed;
-      desiredVz = bot.fleeDir.z * bot.runSpeed;
+      const fleeSpeed = bot.runSpeed * (bot.panicTime > 0 ? 1.12 : 1);
+      desiredVx = bot.fleeDir.x * fleeSpeed;
+      desiredVz = bot.fleeDir.z * fleeSpeed;
       bot.stateTimer -= dt;
       if (bot.stateTimer <= 0) bot.state = 'walk'; // retoma su ruta
+    } else if (bot.state === 'surrender') {
+      // Manos arriba, quieto y mirando a quien le apunta.
+      if (player) lookHeading = Math.atan2(player.x - bot.pos.x, player.z - bot.pos.z);
+    } else if (bot.state === 'phone') {
+      bot.stateTimer -= dt;
+      // Cabeza baja hacia la pantalla, balanceo leve.
+      lookHeading = headingOf(bot.segmentDir) + Math.sin(this.time * 0.4 + bot.phase) * 0.22;
+      if (bot.stateTimer <= 0) bot.state = 'walk';
     } else if (bot.state === 'waitCross') {
       bot.stateTimer -= dt;
       bot.waitTime += dt;
@@ -1165,7 +1592,8 @@ export class PedestrianController {
     }
 
     // --- apartarse del jugador (a pie o despacio) y de otros peatones
-    if (bot.state !== 'flee') {
+    // (huyendo ya va a lo suyo; rendido, quieto con las manos arriba)
+    if (bot.state !== 'flee' && bot.state !== 'surrender') {
       if (player) {
         const dx = bot.pos.x - player.x, dz = bot.pos.z - player.z;
         const dist = Math.hypot(dx, dz);
@@ -1173,7 +1601,7 @@ export class PedestrianController {
           const push = (3.6 - dist) * 1.5;
           desiredVx += (dx / dist) * push;
           desiredVz += (dz / dist) * push;
-          if (bot.state === 'pause' || bot.state === 'waitCross') {
+          if (bot.state === 'pause' || bot.state === 'phone' || bot.state === 'waitCross') {
             // Que le dejen pasar no significa quedarse bloqueando: se aparta.
             desiredVx *= 0.85; desiredVz *= 0.85;
           }
@@ -1192,7 +1620,7 @@ export class PedestrianController {
         }
       }
       for (const other of this.bots) {
-        if (other === bot) continue;
+        if (other === bot || personIgnored(other.person)) continue;
         const dx = bot.pos.x - other.pos.x, dz = bot.pos.z - other.pos.z;
         const dist = Math.hypot(dx, dz);
         if (dist < 1.35 && dist > 0.01) {
@@ -1207,16 +1635,45 @@ export class PedestrianController {
       if (dSpeed > cap) { desiredVx *= cap / dSpeed; desiredVz *= cap / dSpeed; }
     }
 
-    // --- integración con aceleración limitada
+    // --- integración con aceleración limitada, sin atravesar edificios:
+    // el paso se restringe a calzada+acera (deslizándose por la fachada).
     const maxDelta = (bot.state === 'flee' ? 8 : 4.2) * dt;
     let dvx = desiredVx - bot.vel.x, dvz = desiredVz - bot.vel.z;
     const dvLen = Math.hypot(dvx, dvz);
     if (dvLen > maxDelta && dvLen > 0) { dvx *= maxDelta / dvLen; dvz *= maxDelta / dvLen; }
     bot.vel.x += dvx; bot.vel.z += dvz;
-    bot.pos.x = clamp(bot.pos.x + bot.vel.x * dt, -this.bound, this.bound);
-    bot.pos.z = clamp(bot.pos.z + bot.vel.z * dt, -this.bound, this.bound);
+    const prevPos = { ...bot.pos };
+    const nextPos = {
+      x: clamp(bot.pos.x + bot.vel.x * dt, -this.bound, this.bound),
+      z: clamp(bot.pos.z + bot.vel.z * dt, -this.bound, this.bound),
+    };
+    bot.pos = this._constrainMove(prevPos, nextPos);
+    // Velocidad real tras la restricción (para animate y userData.speed).
+    if (dt > 0) {
+      bot.vel.x = (bot.pos.x - prevPos.x) / dt;
+      bot.vel.z = (bot.pos.z - prevPos.z) / dt;
+    }
     bot.speed = Math.hypot(bot.vel.x, bot.vel.z);
     if (bot.speed < 0.03 && bot.state !== 'walk') { bot.vel.x = 0; bot.vel.z = 0; bot.speed = 0; }
+
+    // Anti-atasco contra una fachada: huyendo, girar la huida hacia un
+    // lado público; caminando de vuelta a su ruta, reengancharse a la
+    // esquina más cercana en vez de empujar la pared.
+    const wantSpeed = Math.hypot(desiredVx, desiredVz);
+    if (wantSpeed > 0.6 && bot.speed < wantSpeed * 0.25) {
+      bot.stuckTime = (bot.stuckTime || 0) + dt;
+      if (bot.stuckTime > 0.55) {
+        bot.stuckTime = 0;
+        if (bot.state === 'flee') {
+          const rotated = { x: -bot.fleeDir.z, z: bot.fleeDir.x };
+          bot.fleeDir = this._safeFleeDir(bot, rotated, bot.fleeFrom);
+        } else if (bot.state === 'walk') {
+          this._resyncAfterIgnore(bot);
+        }
+      }
+    } else {
+      bot.stuckTime = 0;
+    }
 
     // --- rumbo suave
     let targetHeading = null;
@@ -1247,6 +1704,19 @@ export class PedestrianController {
       if (dist < 0.8 || passed) this._chooseNext(bot, bot.targetNode);
     }
 
+    // --- pose V2 para animate(t, speed, pose): manos arriba al rendirse,
+    // móvil en la mano (carry) al mirarlo, hurt como sobresalto breve.
+    bot.pose = {
+      punch: 0,
+      aim: false,
+      hurt: clamp(bot.flinchTimer * 1.8, 0, 1),
+      carry: bot.state === 'phone',
+      handsUp: bot.state === 'surrender',
+      surrender: bot.state === 'surrender' ? 1 : 0,
+      phone: bot.state === 'phone',
+      panic: bot.state === 'flee' || bot.panicTime > 0,
+    };
+
     this._sync(bot, dt);
   }
 
@@ -1257,10 +1727,683 @@ export class PedestrianController {
     if (!person.userData) person.userData = {};
     person.userData.speed = bot.speed;
     person.userData.state = bot.state;
+    person.userData.pose = bot.pose;
+    person.userData.panic = bot.state === 'flee' || bot.panicTime > 0;
+    person.userData.jogger = bot.jogger;
+    person.userData.phoneUser = bot.phoneUser;
     if (group) {
       if (!group.userData) group.userData = {};
       group.userData.speed = bot.speed;
       group.userData.state = bot.state;
+      group.userData.pose = bot.pose;
+      group.userData.panic = person.userData.panic;
+    }
+  }
+}
+
+// ============================================================ POLICÍA
+// Persecución por la red vial (BFS entre cruces, carril derecho) y directa
+// fuera de ella cuando el jugador se sale o ya está cerca. Roles por unidad:
+// persecución, bloqueo por delante y flanqueo. Embestida moderada con
+// onRam(strength) y cooldown; bust acumulado con onBust(progress) si el
+// jugador va a pie, lento y cerca de patrullas. Con wanted=0 patrulla por
+// la red vial (o se retira si opts.withdrawWhenCalm).
+//
+// Colocación inicial: si el vehículo ya trae posición (group.position no
+// nula, userData.keepPosition o opts.keepPositions/spawnPositions) se
+// respeta; si no, se reparte por las calles como el tráfico.
+export class PoliceController {
+  /**
+   * @param {Array} vehicles objetos de createVehicle('police') en escena
+   * @param {number[]} roadCoords coordenadas de las calles (mismo array X y Z)
+   * @param {object} [opts] {seed, bound, laneOffset, spawnAvoid,
+   *   keepPositions, spawnPositions:[{x,z,heading}], withdrawWhenCalm,
+   *   hideWhenWithdrawn}
+   */
+  constructor(vehicles, roadCoords, opts = {}) {
+    this.vehicles = vehicles || [];
+    this.roadCoords = [...(roadCoords || [0])].sort((a, b) => a - b);
+    this.opts = opts;
+    this.rng = mulberry32(opts.seed ?? 0x9011CE);
+    this.laneOffset = opts.laneOffset ?? 4.5;
+    this.bound = opts.bound ?? opts.worldBound ?? opts.mapBound ?? 492;
+    this.time = 0;
+    this.wanted = 0;
+    this.bustProgress = 0;
+    this.units = [];
+    this._playerVel = new VelocityTracker();
+    this._nextId = 1;
+    this._ramGlobalCooldown = 0; // moderación entre todas las unidades
+    for (const v of this.vehicles) this._addUnit(v, true);
+  }
+
+  // Unidades desplegadas (patrullando o persiguiendo), sin contar disabled
+  // ni retiradas. pursuitCount: las que persiguen ahora mismo.
+  get activeCount() {
+    return this.units.filter((u) => u.active && !vehicleDisabled(u.vehicle)).length;
+  }
+
+  get pursuitCount() {
+    return this.wanted > 0 ? this.activeCount : 0;
+  }
+
+  add(vehicle) { return this._addUnit(vehicle, false); }
+
+  remove(vehicle) {
+    const i = this.units.findIndex((u) => u.vehicle === vehicle);
+    if (i < 0) return false;
+    this.units.splice(i, 1);
+    const j = this.vehicles.indexOf(vehicle);
+    if (j >= 0) this.vehicles.splice(j, 1);
+    return true;
+  }
+
+  _addUnit(vehicle, initial) {
+    const dims = vehicle.dimensions || {};
+    const index = this.units.length;
+    const group = vehicle.group;
+    const groupPos = (group && group.position) || { x: 0, z: 0 };
+    const spawnPos = this.opts.spawnPositions && this.opts.spawnPositions[index];
+    const keep = !!(spawnPos || this.opts.keepPositions ||
+      (group && group.userData && group.userData.keepPosition) ||
+      Math.hypot(groupPos.x, groupPos.z) > 0.5);
+    const unit = {
+      id: this._nextId++,
+      index,
+      vehicle,
+      type: vehicle.type || 'police',
+      length: dims.length || 4.7,
+      width: dims.width || 1.95,
+      role: index === 1 ? 'block' : index === 2 ? 'flank' : 'chase',
+      lateralOffset: [0, 0, 0, -3.6, 3.6, -6.5, 6.5][index] || 0,
+      pos: { x: groupPos.x, z: groupPos.z },
+      heading: group && group.rotation ? group.rotation.y : 0,
+      speed: 0, accelActual: 0, headingRate: 0,
+      wheelSpin: 0, steerAngle: 0,
+      wheelRadius: 0.35,
+      active: true, hiddenByUs: false, wasDisabled: false,
+      state: 'patrol', // patrol | chase | block | flank | withdraw | reverse
+      path: null, pathTimer: this.rng() * 0.5,
+      patrolTarget: null, patrolNode: null,
+      ramCooldown: 0, ramCount: 0, stuckTime: 0, reverseTimer: 0,
+      brakeOn: false, avoidSide: 0,
+    };
+    if (spawnPos) {
+      unit.pos = { x: spawnPos.x, z: spawnPos.z };
+      if (typeof spawnPos.heading === 'number') unit.heading = spawnPos.heading;
+    } else if (!keep) {
+      this._spawn(unit);
+    } else {
+      const t = vehicle.userData && vehicle.userData.traffic;
+      if (t && typeof t.speed === 'number') unit.speed = t.speed;
+    }
+    if (!initial && this.vehicles.indexOf(vehicle) < 0) this.vehicles.push(vehicle);
+    this.units.push(unit);
+    if (typeof vehicle.setBrakeLights === 'function') vehicle.setBrakeLights(false);
+    if (typeof vehicle.setReverseLights === 'function') vehicle.setReverseLights(false);
+    this._sync(unit, 0);
+    return unit;
+  }
+
+  // Reparto inicial por carriles, sin solaparse ni nacer sobre el jugador.
+  _spawn(unit) {
+    const rng = this.rng, roads = this.roadCoords;
+    const avoid = this.opts.spawnAvoid || { x: 0, z: 0, radius: 30 };
+    const minRoad = roads[0], maxRoad = roads[roads.length - 1];
+    let best = null, bestScore = -Infinity;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const axis = rng() < 0.5 ? 'ns' : 'ew';
+      const road = roads[Math.floor(rng() * roads.length)];
+      const dir = axis === 'ns' ? (rng() < 0.5 ? DIR_N : DIR_S)
+        : (rng() < 0.5 ? DIR_E : DIR_W);
+      const s = roads.length > 1
+        ? lerp(minRoad + 12, maxRoad - 12, rng())
+        : (rng() - 0.5) * 320;
+      const right = rightOf(dir);
+      const pos = axis === 'ns'
+        ? { x: road + right.x * this.laneOffset, z: s }
+        : { x: s, z: road + right.z * this.laneOffset };
+      let score = Math.hypot(pos.x - avoid.x, pos.z - avoid.z) - (avoid.radius || 0);
+      for (const other of this.units) {
+        score = Math.min(score, Math.hypot(pos.x - other.pos.x, pos.z - other.pos.z) - 18);
+      }
+      if (score > bestScore) { bestScore = score; best = { pos, dir }; }
+      if (score > 16) break;
+    }
+    unit.pos = { ...best.pos };
+    unit.heading = headingOf(best.dir);
+    unit.speed = 7 + rng() * 3; // ya viene patrullando
+  }
+
+  // ------------------------------------------------------------ red vial
+  _nearestRoadDist(pos) {
+    let best = Infinity;
+    for (const r of this.roadCoords) {
+      best = Math.min(best, Math.abs(pos.x - r), Math.abs(pos.z - r));
+    }
+    return best;
+  }
+
+  _sameRoad(a, b) {
+    for (const r of this.roadCoords) {
+      if (Math.abs(a.x - r) <= 11 && Math.abs(b.x - r) <= 11) return true;
+      if (Math.abs(a.z - r) <= 11 && Math.abs(b.z - r) <= 11) return true;
+    }
+    return false;
+  }
+
+  _nearestNode(pos) {
+    let bi = 0, bj = 0, best = Infinity;
+    this.roadCoords.forEach((x, i) => {
+      this.roadCoords.forEach((z, j) => {
+        const d = (x - pos.x) * (x - pos.x) + (z - pos.z) * (z - pos.z);
+        if (d < best) { best = d; bi = i; bj = j; }
+      });
+    });
+    return { i: bi, j: bj, x: this.roadCoords[bi], z: this.roadCoords[bj] };
+  }
+
+  // BFS en la cuadrícula de cruces (como mucho unas decenas de nodos).
+  _roadPath(fromPos, toPos) {
+    const start = this._nearestNode(fromPos);
+    const goal = this._nearestNode(toPos);
+    const n = this.roadCoords.length;
+    const key = (i, j) => i * n + j;
+    const prev = new Map([[key(start.i, start.j), null]]);
+    const queue = [start];
+    while (queue.length) {
+      const cur = queue.shift();
+      if (cur.i === goal.i && cur.j === goal.j) break;
+      for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const i = cur.i + di, j = cur.j + dj;
+        if (i < 0 || j < 0 || i >= n || j >= n || prev.has(key(i, j))) continue;
+        prev.set(key(i, j), cur);
+        queue.push({ i, j, x: this.roadCoords[i], z: this.roadCoords[j] });
+      }
+    }
+    const nodes = [];
+    let cur = goal;
+    while (cur) {
+      nodes.unshift({ x: cur.x, z: cur.z });
+      cur = prev.get(key(cur.i, cur.j));
+    }
+    return nodes;
+  }
+
+  _choosePatrolTarget(unit) {
+    const roads = this.roadCoords;
+    if (this.opts.withdrawWhenCalm && this.wanted <= 0) {
+      // Retirada: al cruce perimetral más cercano.
+      const minRoad = roads[0], maxRoad = roads[roads.length - 1];
+      const node = this._nearestNode(unit.pos);
+      const edge = {
+        x: Math.abs(node.x - minRoad) < Math.abs(node.x - maxRoad) ? minRoad : maxRoad,
+        z: node.z,
+      };
+      unit.patrolNode = edge;
+      unit.patrolTarget = edge;
+      return;
+    }
+    const from = unit.patrolNode || this._nearestNode(unit.pos);
+    const options = [];
+    for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const i = from.i !== undefined ? from.i + di : null;
+      const j = from.j !== undefined ? from.j + dj : null;
+      if (i === null || i < 0 || j < 0 || i >= roads.length || j >= roads.length) continue;
+      options.push({ i, j, x: roads[i], z: roads[j], di, dj });
+    }
+    if (!options.length) {
+      // Una sola calle: patrullar de un extremo a otro.
+      const s = unit.pos.z > 0 ? -150 : 150;
+      unit.patrolNode = null;
+      unit.patrolTarget = { x: roads[0] - this.laneOffset, z: s };
+      return;
+    }
+    // Tiende a seguir recto si venía de un cruce anterior.
+    const chosen = options[Math.floor(this.rng() * options.length)];
+    const dir = { x: chosen.di, z: chosen.dj };
+    const right = rightOf(dir);
+    unit.patrolNode = chosen;
+    unit.patrolTarget = {
+      x: chosen.x + right.x * this.laneOffset,
+      z: chosen.z + right.z * this.laneOffset,
+    };
+  }
+
+  // Seguimiento de la ruta por cruces con lookahead sobre la polilínea:
+  // objetivo un poco por delante del punto más cercano de la ruta, en el
+  // carril derecho. Evita orbitar cruces y cortar manzanas. Devuelve null
+  // si ya queda poca ruta (toca aproximación directa al jugador).
+  _roadTarget(unit, player, maxSpeed) {
+    if (unit.pathTimer <= 0 || !unit.path || !unit.path.length) {
+      unit.path = this._roadPath(unit.pos, player);
+      unit.pathTimer = 0.7;
+    }
+    const path = unit.path;
+    if (path.length < 2) return null;
+    // Punto más cercano de la polilínea.
+    let bestSeg = 0, bestT = 0, bestDist = Infinity, bestPoint = path[0];
+    for (let i = 0; i < path.length - 1; i++) {
+      const a = path[i], b = path[i + 1];
+      const abx = b.x - a.x, abz = b.z - a.z;
+      const len2 = abx * abx + abz * abz || 1;
+      const t = clamp(((unit.pos.x - a.x) * abx + (unit.pos.z - a.z) * abz) / len2, 0, 1);
+      const px = a.x + abx * t, pz = a.z + abz * t;
+      const d = Math.hypot(unit.pos.x - px, unit.pos.z - pz);
+      if (d < bestDist) { bestDist = d; bestSeg = i; bestT = t; bestPoint = { x: px, z: pz }; }
+    }
+    // Avanzar el lookahead a lo largo de la ruta.
+    let remaining = clamp(11 + Math.abs(unit.speed) * 0.55, 13, 25);
+    let seg = bestSeg;
+    let point = { ...bestPoint };
+    let segDir = { x: 0, z: 1 };
+    let turnDist = Infinity;
+    while (seg < path.length - 1) {
+      const b = path[seg + 1];
+      const dx = b.x - point.x, dz = b.z - point.z;
+      const segLen = Math.hypot(dx, dz);
+      segDir = segLen > 0.01 ? { x: dx / segLen, z: dz / segLen } : segDir;
+      if (segLen >= remaining) {
+        point = { x: point.x + segDir.x * remaining, z: point.z + segDir.z * remaining };
+        remaining = 0;
+        // ¿Hay giro en el siguiente cruce? Para frenar antes de la esquina.
+        if (seg + 2 < path.length) {
+          const c = path[seg + 2];
+          const nextDir = { x: Math.sign(c.x - b.x), z: Math.sign(c.z - b.z) };
+          if (!sameDir(nextDir, { x: Math.round(segDir.x), z: Math.round(segDir.z) })) {
+            turnDist = Math.hypot(b.x - unit.pos.x, b.z - unit.pos.z);
+          }
+        }
+        break;
+      }
+      remaining -= segLen;
+      point = { ...b };
+      seg++;
+    }
+    if (remaining > 0) return null; // fin de ruta: directo al jugador
+    const right = rightOf(segDir);
+    return {
+      x: point.x + right.x * this.laneOffset,
+      z: point.z + right.z * this.laneOffset,
+      mode: 'road',
+      cap: Math.min(maxSpeed, 20 + this.wanted * 1.2),
+      turnDist,
+    };
+  }
+
+  // Objetivo y modo según wanted, rol y red vial.
+  _targetFor(unit, context, distToPlayer) {
+    const player = context.player;
+    if (this.wanted <= 0 || !player) {
+      if (!unit.patrolTarget) this._choosePatrolTarget(unit);
+      return {
+        x: unit.patrolTarget.x, z: unit.patrolTarget.z,
+        mode: this.opts.withdrawWhenCalm ? 'withdraw' : 'patrol',
+        cap: this.opts.withdrawWhenCalm ? 13 : 10.5,
+      };
+    }
+    const pv = this._playerVel;
+    const playerSpeed = Math.max(pv.speed, Math.abs(player.speed || 0));
+    const maxSpeed = this._maxSpeed(unit);
+    // Punto de interceptación según velocidad del jugador.
+    const lead = player.inCar ? clamp(distToPlayer / 30, 0, 1.25) : 0.22;
+    let tx = player.x + pv.vx * lead;
+    let tz = player.z + pv.vz * lead;
+    let mode = 'chase';
+
+    const playerOffRoad = this._nearestRoadDist(player) > 12.5;
+    const direct = distToPlayer < 30 || this._sameRoad(unit.pos, player) ||
+      (playerOffRoad && distToPlayer < 95) || this.roadCoords.length < 2;
+    if (!direct) {
+      // Lejos y en la cuadrícula: por las calles hasta su zona.
+      const roadTarget = this._roadTarget(unit, player, maxSpeed);
+      if (roadTarget) return roadTarget;
+    }
+
+    // Roles en la aproximación final (solo contra coche en marcha).
+    if (player.inCar && playerSpeed > 4 && distToPlayer < 85 && this.wanted >= 2) {
+      const vx = pv.speed > 0.5 ? pv.vx / pv.speed : Math.sin(player.heading || 0);
+      const vz = pv.speed > 0.5 ? pv.vz / pv.speed : Math.cos(player.heading || 0);
+      if (unit.role === 'block') {
+        // A ponerse delante para cerrarle el paso.
+        tx = player.x + vx * (11 + playerSpeed * 0.55);
+        tz = player.z + vz * (11 + playerSpeed * 0.55);
+        mode = 'block';
+      } else if (unit.role === 'flank') {
+        const side = unit.index % 2 === 0 ? 1 : -1;
+        tx = player.x + pv.vx * 0.45 + (-vz) * 7 * side;
+        tz = player.z + pv.vz * 0.45 + vx * 7 * side;
+        mode = 'flank';
+      }
+    }
+    if (mode === 'chase' && unit.lateralOffset && distToPlayer > 16) {
+      // Que no se apilen todas en la misma línea.
+      const dx = tx - unit.pos.x, dz = tz - unit.pos.z;
+      const len = Math.hypot(dx, dz) || 1;
+      tx += (-dz / len) * unit.lateralOffset;
+      tz += (dx / len) * unit.lateralOffset;
+    }
+    return { x: tx, z: tz, mode, cap: maxSpeed };
+  }
+
+  _maxSpeed(unit) {
+    const top = unit.vehicle.topSpeed || 27;
+    // Más estrellas, más prisa; sin pasar mucho del tope del coche.
+    return Math.min(top * 1.04, 17 + this.wanted * 3.3);
+  }
+
+  // ------------------------------------------------------------ update
+  update(dt, context = {}) {
+    if (!dt || dt <= 0) return;
+    const totalDt = Math.min(dt, 0.25);
+    this.time += totalDt;
+    this._playerVel.update(context.player, totalDt);
+    this.wanted = clamp(context.wanted || 0, 0, 5);
+    this._ramGlobalCooldown = Math.max(0, this._ramGlobalCooldown - totalDt);
+    const steps = Math.max(1, Math.ceil(totalDt / 0.034));
+    const h = totalDt / steps;
+    for (let i = 0; i < steps; i++) {
+      for (const unit of this.units) this._updateUnit(unit, h, context);
+    }
+    this._updateBust(totalDt, context);
+    // Luces de la barra policial (y lo que el modelo actualice ahí).
+    const lightTime = typeof context.time === 'number' ? context.time : this.time;
+    for (const unit of this.units) {
+      if (!unit.active || vehicleDisabled(unit.vehicle)) continue;
+      const group = unit.vehicle.group;
+      if (group && group.userData) {
+        group.userData.siren = this.wanted > 0;
+        group.userData.sirenActive = this.wanted > 0;
+        if (typeof group.userData.update === 'function') group.userData.update(lightTime);
+      }
+    }
+  }
+
+  _updateBust(dt, context) {
+    const player = context.player;
+    let accumulating = false;
+    if (player && this.wanted > 0 && !player.inCar) {
+      const playerSpeed = Math.max(this._playerVel.speed, Math.abs(player.speed || 0));
+      let nearest = Infinity, nearCount = 0;
+      for (const unit of this.units) {
+        if (!unit.active || vehicleDisabled(unit.vehicle)) continue;
+        const d = Math.hypot(unit.pos.x - player.x, unit.pos.z - player.z);
+        nearest = Math.min(nearest, d);
+        if (d < 12) nearCount++;
+      }
+      if (playerSpeed < 2.3 && nearest < 9.5) {
+        // A pie, lento y rodeado: el bust sube; más cerca y más unidades, antes.
+        const rate = 0.16 + 0.3 * (1 - nearest / 9.5) +
+          Math.min(0.1, Math.max(0, nearCount - 1) * 0.05);
+        this.bustProgress = clamp(this.bustProgress + rate * dt, 0, 1);
+        accumulating = true;
+      }
+    }
+    if (!accumulating && this.bustProgress > 0) {
+      const decay = !player || player.inCar || this.wanted <= 0 ? 0.3 : 0.16;
+      this.bustProgress = clamp(this.bustProgress - decay * dt, 0, 1);
+    }
+    if (typeof context.onBust === 'function') {
+      try { context.onBust(this.bustProgress); } catch (e) { /* no romper el juego */ }
+    }
+  }
+
+  _updateUnit(unit, dt, context) {
+    const vehicle = unit.vehicle, group = vehicle.group;
+    if (vehicleDisabled(vehicle)) {
+      // Robada o fuera de juego: no moverla ni tocar sus luces.
+      const p = (group && group.position) || unit.pos;
+      unit.pos = { x: p.x, z: p.z };
+      if (group && group.rotation) unit.heading = group.rotation.y;
+      unit.speed = 0;
+      unit.wasDisabled = true;
+      return;
+    }
+    if (unit.wasDisabled) {
+      unit.wasDisabled = false;
+      unit.speed = 0;
+      unit.path = null;
+      unit.patrolTarget = null;
+    }
+    if (!unit.active) {
+      if (this.wanted > 0) {
+        // Vuelve el wanted: la unidad retirada se redespliega donde esté.
+        unit.active = true;
+        if (unit.hiddenByUs && group) { group.visible = true; unit.hiddenByUs = false; }
+        unit.path = null;
+      } else {
+        return;
+      }
+    }
+    unit.pathTimer -= dt;
+    unit.ramCooldown = Math.max(0, unit.ramCooldown - dt);
+
+    const player = context.player;
+    const pv = this._playerVel;
+    const distToPlayer = player
+      ? Math.hypot(player.x - unit.pos.x, player.z - unit.pos.z) : Infinity;
+    const target = this._targetFor(unit, context, distToPlayer);
+    unit.state = unit.reverseTimer > 0 ? 'reverse' : target.mode;
+    const dxT = target.x - unit.pos.x, dzT = target.z - unit.pos.z;
+    const distTarget = Math.hypot(dxT, dzT);
+
+    // Llegada a destino de patrulla / retirada.
+    if ((target.mode === 'patrol' || target.mode === 'withdraw') && distTarget < 7.5) {
+      if (target.mode === 'withdraw') {
+        unit.active = false;
+        unit.speed = 0;
+        unit.state = 'withdrawn';
+        if (this.opts.hideWhenWithdrawn && group) {
+          group.visible = false;
+          unit.hiddenByUs = true;
+        }
+        this._sync(unit, dt);
+        return;
+      }
+      this._choosePatrolTarget(unit);
+    }
+
+    // --- velocidad deseada
+    let desired = target.cap;
+    let desiredHeading = Math.atan2(dxT, dzT);
+    const headingErr = angleDiff(desiredHeading, unit.heading);
+    // Frenar para girar cerrado; a alta velocidad no se gira de golpe.
+    if (Math.abs(headingErr) > 0.45) {
+      desired *= clamp(1.18 - Math.abs(headingErr) * 0.42, 0.22, 1);
+    }
+    if ((target.mode === 'road' || target.mode === 'patrol') && distTarget < 17) {
+      desired = Math.min(desired, Math.max(4.6, distTarget * 0.72)); // esquina
+    }
+    if (target.turnDist !== undefined && target.turnDist < 30) {
+      desired = Math.min(desired, Math.max(6.5, target.turnDist * 0.62 + 3.5));
+    }
+    if (target.mode === 'block' && distTarget < 9) {
+      desired = Math.min(desired, Math.max(0, (distTarget - 1.5) * 0.9)); // aguantar el bloqueo
+    }
+    const playerSpeed = player
+      ? Math.max(pv.speed, Math.abs(player.speed || 0)) : 0;
+    // Perfil de parada que llega a 0 a `stopDist` sin pasarse de largo.
+    const stopProfile = (stopDist) => {
+      const gap = Math.max(0, distToPlayer - stopDist);
+      return Math.min(gap * 1.35, Math.sqrt(2 * 4.2 * gap));
+    };
+    if (this.wanted > 0 && player && !player.inCar) {
+      // A pie no se atropella: parar a unos metros para el bust.
+      desired = Math.min(desired, stopProfile(3.4));
+      if (distToPlayer < 2.3) desired = 0;
+    } else if (this.wanted > 0 && player && player.inCar) {
+      if (playerSpeed < 2 && target.mode === 'chase') {
+        // Coche parado: cerrarle la salida sin empujarlo a través del mapa.
+        desired = Math.min(desired, stopProfile(3.6));
+      } else if (unit.ramCooldown > 0 && distToPlayer < 8) {
+        // Tras embestir, no seguir empujando: acompañar sin machacar.
+        desired = Math.min(desired, playerSpeed + 1.6);
+      } else if (distToPlayer < 9 && Math.abs(headingErr) < 0.5) {
+        desired = Math.max(desired, Math.min(target.cap, playerSpeed + 3.5)); // a por él
+      }
+    }
+
+    // --- esquivar obstáculos (props rotos, coches destruidos...) y a las
+    // demás patrullas. El obstáculo del propio jugador se ignora: a él se
+    // le embiste / se le para al lado, no se le esquiva.
+    const f = { x: Math.sin(unit.heading), z: Math.cos(unit.heading) };
+    const r = rightOf(f);
+    const lookahead = 8 + Math.abs(unit.speed) * 1.15;
+    const desiredBeforeAvoid = desired;
+    const avoid = (ox, oz, radius, capSpeed) => {
+      const dx = ox - unit.pos.x, dz = oz - unit.pos.z;
+      const long = dx * f.x + dz * f.z;
+      const lat = dx * r.x + dz * r.z;
+      if (long < 0.5 || long > lookahead) return;
+      const clearance = radius + 1.55;
+      if (Math.abs(lat) < clearance + 1.6) {
+        // Girar alejándose, con histéresis: si el obstáculo está justo
+        // delante, mantener el lado elegido en vez de oscilar y atravesarlo.
+        let side;
+        if (Math.abs(lat) > 0.6) {
+          // lat>0: obstáculo a la derecha; girar a la izquierda es
+          // aumentar heading (0=+Z, PI/2=+X, PI=-Z).
+          side = lat > 0 ? 1 : -1;
+          unit.avoidSide = side;
+        } else {
+          side = unit.avoidSide || (unit.index % 2 === 0 ? 1 : -1);
+          unit.avoidSide = side;
+        }
+        const strength = clamp((clearance + 1.6 - Math.abs(lat)) / (clearance + 1.6), 0, 1);
+        desiredHeading += side * strength * 1.0;
+        if (Math.abs(lat) < clearance) {
+          // Aflojar con tiempo para poder apartarse.
+          desired = Math.min(desired, Math.max(capSpeed, long * 0.85, 4.5));
+          if (long < radius + 6) {
+            desired = Math.min(desired, Math.max(capSpeed, (long - radius - 2) * 0.85));
+          }
+        }
+      }
+    };
+    for (const ob of context.obstacles || []) {
+      if (!ob || typeof ob.x !== 'number') continue;
+      if (Math.hypot(ob.x - unit.pos.x, ob.z - unit.pos.z) < 2) continue; // yo
+      if (player && Math.hypot(ob.x - player.x, ob.z - player.z) < 3) continue;
+      avoid(ob.x, ob.z, ob.radius || 0.7, 0);
+    }
+    for (const other of this.units) {
+      if (other === unit || !other.active || vehicleDisabled(other.vehicle)) continue;
+      // Compañera parada delante: rodearla despacio, no quedarse clavado
+      // morro con morro (p. ej. al salir del bust a patrullar).
+      const capFloor = other.speed < 0.5 ? 2.1 : Math.max(0, other.speed - 0.5);
+      avoid(other.pos.x, other.pos.z, 1.5, capFloor);
+    }
+
+    // --- anti-atasco: si quiere avanzar y no puede (aunque la esquiva le
+    // haya capado la velocidad), marcha atrás y replan.
+    if (desiredBeforeAvoid > 4 && Math.abs(unit.speed) < 0.7 && distTarget > 6 &&
+        unit.reverseTimer <= 0) {
+      unit.stuckTime += dt;
+      if (unit.stuckTime > 1.1) {
+        unit.stuckTime = 0;
+        unit.reverseTimer = 0.85;
+        unit.path = null;
+        unit.pathTimer = 0;
+      }
+    } else {
+      unit.stuckTime = Math.max(0, unit.stuckTime - dt * 2);
+    }
+
+    // --- dirección y aceleración
+    const prevHeading = unit.heading;
+    if (unit.reverseTimer > 0) {
+      unit.reverseTimer -= dt;
+      desired = -4.6;
+      // Retrocediendo, girar el morro hacia el objetivo.
+      const turn = clamp(angleDiff(desiredHeading, unit.heading), -1, 1);
+      unit.heading -= turn * 0.85 * dt;
+      unit.steerAngle = lerp(unit.steerAngle, clamp(-turn * 0.55, -0.55, 0.55), clamp(dt * 8, 0, 1));
+    } else {
+      const maxTurn = clamp(0.5 + Math.abs(unit.speed) * 0.055, 0.55, 1.55);
+      const err = angleDiff(desiredHeading, unit.heading);
+      unit.heading += clamp(err, -maxTurn * dt, maxTurn * dt);
+      const steerTarget = clamp(err * 1.15, -0.55, 0.55);
+      unit.steerAngle = lerp(unit.steerAngle, steerTarget, clamp(dt * 8, 0, 1));
+    }
+    unit.heading = Math.atan2(Math.sin(unit.heading), Math.cos(unit.heading));
+    const accelMax = clamp((vehicle.acceleration || 5) * 1.3, 3.6, 8.5);
+    const brakeMax = 9.5;
+    // Ganancia de frenada alta: seguir el perfil de parada sin pasarse.
+    const commanded = clamp((desired - unit.speed) * (desired < unit.speed ? 2.8 : 1.5),
+      -brakeMax, accelMax);
+    const jerk = (commanded < unit.accelActual ? 26 : 14) * dt;
+    unit.accelActual += clamp(commanded - unit.accelActual, -jerk, jerk);
+    unit.speed += unit.accelActual * dt;
+    if (desired === 0 && Math.abs(unit.speed) < 0.25) unit.speed = 0;
+    unit.speed = clamp(unit.speed, -6, this._maxSpeed(unit) + 2);
+
+    unit.pos.x = clamp(unit.pos.x + Math.sin(unit.heading) * unit.speed * dt,
+      -this.bound, this.bound);
+    unit.pos.z = clamp(unit.pos.z + Math.cos(unit.heading) * unit.speed * dt,
+      -this.bound, this.bound);
+    unit.wheelSpin += (unit.speed * dt) / unit.wheelRadius;
+    const rawRate = dt > 0 ? angleDiff(unit.heading, prevHeading) / dt : 0;
+    unit.headingRate = lerp(unit.headingRate, rawRate, clamp(dt * 9, 0, 1));
+
+    // --- embestida moderada al contacto con el coche del jugador
+    if (this.wanted > 0 && player && player.inCar && unit.ramCooldown <= 0 &&
+        this._ramGlobalCooldown <= 0) {
+      const dx = player.x - unit.pos.x, dz = player.z - unit.pos.z;
+      const long = dx * f.x + dz * f.z;
+      const lat = dx * r.x + dz * r.z;
+      // Elipse de contacto coche-coche (morro/lateral).
+      const contact = (long / 4.5) * (long / 4.5) + (lat / 2.05) * (lat / 2.05) < 1;
+      if (contact) {
+        const dist = Math.hypot(dx, dz) || 1;
+        const closing = ((Math.sin(unit.heading) * unit.speed - pv.vx) * dx +
+          (Math.cos(unit.heading) * unit.speed - pv.vz) * dz) / dist;
+        if (closing > 0.8) {
+          const strength = clamp(0.18 + closing / 13, 0.18, 1);
+          unit.ramCooldown = 2.2;
+          this._ramGlobalCooldown = 0.9;
+          unit.ramCount++;
+          unit.speed *= 0.72; // no atravesarlo: impacto y a acompañar
+          if (typeof context.onRam === 'function') {
+            try { context.onRam(strength); } catch (e) { /* no romper el juego */ }
+          }
+        }
+      }
+    }
+
+    const wantBrake = unit.accelActual < -1.1 ||
+      (Math.abs(unit.speed) < 0.05 && desired < 0.05 && this.wanted > 0 && player && !player.inCar);
+    if (wantBrake !== unit.brakeOn) {
+      unit.brakeOn = wantBrake;
+      if (typeof vehicle.setBrakeLights === 'function') vehicle.setBrakeLights(wantBrake);
+    }
+    if (typeof vehicle.setReverseLights === 'function') {
+      vehicle.setReverseLights(unit.speed < -0.3);
+    }
+    this._sync(unit, dt);
+  }
+
+  _sync(unit, dt) {
+    syncVehicleVisual(unit.vehicle, unit.pos, unit.heading, {
+      speed: unit.speed,
+      steerAngle: unit.steerAngle,
+      wheelSpin: unit.wheelSpin,
+      bodyRoll: clamp(unit.headingRate * Math.abs(unit.speed) * 0.006, -0.05, 0.05),
+      bodyPitch: clamp(-unit.accelActual * 0.01, -0.035, 0.04),
+      suspension: clamp(unit.accelActual * 0.014, -0.045, 0.045),
+    }, dt);
+    if (!unit.vehicle.userData) unit.vehicle.userData = {};
+    unit.vehicle.userData.police = {
+      speed: unit.speed,
+      heading: unit.heading,
+      state: unit.state,
+      role: unit.role,
+      active: unit.active,
+      bust: this.bustProgress,
+    };
+    const group = unit.vehicle.group;
+    if (group) {
+      if (!group.userData) group.userData = {};
+      group.userData.police = unit.vehicle.userData.police;
     }
   }
 }
