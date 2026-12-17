@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Chato City — Mundo Abierto</title>
+<meta name="description" content="Chato City: un mundo abierto 3D en el navegador. Explora la ciudad, entra a casas y tiendas, maneja carros y convive con el tráfico. Sin misiones, solo libertad.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌆</text></svg>">
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "./lib/three.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="loading">
+  <div class="load-box">
+    <div class="load-title">🌆 CHATO CITY</div>
+    <div class="load-sub">Construyendo la ciudad…</div>
+    <div class="load-bar"><div id="load-fill"></div></div>
+    <div id="load-tip">Tip: pulsa F junto a un carro para manejarlo</div>
+  </div>
+</div>
+
+<div id="hud" class="hidden">
+  <div id="top-left">
+    <div id="clock">17:30</div>
+    <div id="district">Centro</div>
+    <div id="money">$ 12,450</div>
+  </div>
+  <div id="top-right">
+    <button id="btn-camera" title="Cambiar cámara">📷</button>
+    <button id="btn-sound" title="Sonido">🔊</button>
+    <button id="btn-help" title="Ayuda">?</button>
+  </div>
+  <canvas id="minimap" width="170" height="170"></canvas>
+  <div id="speedo" class="hidden"><span id="speed-num">0</span><small>km/h</small><div id="gear">N</div></div>
+  <div id="prompt" class="hidden"></div>
+  <div id="toast" class="hidden"></div>
+</div>
+
+<div id="help" class="hidden">
+  <div class="help-box">
+    <h2>🌆 Chato City</h2>
+    <p>Mundo abierto sin misiones: explora, entra a casas y tiendas, maneja lo que encuentres.</p>
+    <table>
+      <tr><td><b>W A S D</b></td><td>Moverte / manejar</td></tr>
+      <tr><td><b>Shift</b></td><td>Correr</td></tr>
+      <tr><td><b>Espacio</b></td><td>Saltar / freno de mano</td></tr>
+      <tr><td><b>F</b></td><td>Subir / bajar del carro</td></tr>
+      <tr><td><b>Mouse</b></td><td>Arrastrar para mirar · rueda para zoom</td></tr>
+      <tr><td><b>C</b></td><td>Cámara (cerca / lejos / primera persona)</td></tr>
+      <tr><td><b>H</b></td><td>Claxon</td></tr>
+      <tr><td><b>L</b></td><td>Luces del carro</td></tr>
+      <tr><td><b>Táctil</b></td><td>Joystick izquierdo, arrastra a la derecha para mirar</td></tr>
+    </table>
+    <button id="btn-close-help">¡A jugar!</button>
+  </div>
+</div>
+
+<div id="touch" class="hidden">
+  <div id="joystick"><div id="joy-knob"></div></div>
+  <div id="touch-buttons">
+    <button id="t-action" class="tbtn big">🚗</button>
+    <button id="t-jump" class="tbtn">⬆</button>
+    <button id="t-run" class="tbtn">🏃</button>
+  </div>
+  <div id="drive-buttons" class="hidden">
+    <button id="t-brake" class="tbtn pedal">🛑</button>
+    <button id="t-gas" class="tbtn pedal gas">▲</button>
+  </div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
